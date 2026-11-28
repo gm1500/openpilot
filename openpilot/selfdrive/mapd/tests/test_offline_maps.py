@@ -1,8 +1,10 @@
 import io
+import hashlib
 import tarfile
 from dataclasses import replace
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
+from urllib.parse import urlparse, parse_qs
 
 import pytest
 
@@ -172,7 +174,7 @@ def test_onroad_pause_during_download_leaves_installed_maps_unchanged(store, tmp
   install(store, tmp_path)
   previous = store.manifest['groups']['0_0'].copy()
   response = Mock()
-  response.headers = {'Content-Length': '9'}
+  response.headers = {'Content-Length': '9', 'Last-Modified': 'Sat, 28 Nov 2026 05:11:15 GMT'}
   response.iter_content.return_value = [b'abc', b'def', b'ghi']
   response.__enter__ = Mock(return_value=response)
   response.__exit__ = Mock(return_value=False)
@@ -192,7 +194,7 @@ def test_metered_toggle_pauses_transfer_and_unmetered_allows_restart(store, tmp_
   previous = store.manifest['groups']['0_0'].copy()
   params = Mock(get_bool=Mock(return_value=True))
   sm = NetworkSM()
-  response = Mock(headers={'Content-Length': '9'})
+  response = Mock(headers={'Content-Length': '9', 'Last-Modified': 'Sat, 28 Nov 2026 05:11:15 GMT'})
   response.__enter__ = Mock(return_value=response)
   response.__exit__ = Mock(return_value=False)
   session = NS(get=lambda *args, **kwargs: response)
@@ -211,8 +213,72 @@ def test_metered_toggle_pauses_transfer_and_unmetered_allows_restart(store, tmp_
   sm['deviceState'].networkMetered = False
   response.iter_content.return_value = [b'abc', b'def', b'ghi']
   check()
-  path = download.fetch_archive(store, '0_0', check, lambda *args: None, session)
+  path, _ = download.fetch_archive(store, '0_0', check, lambda *args: None, session)
   assert path.read_bytes() == b'abcdefghi'
+  assert store.manifest['groups']['0_0'] == previous
+
+
+def map_response(data, modified='Sat, 28 Nov 2026 05:11:15 GMT'):
+  response = Mock(headers={'Content-Length': str(len(data)), 'Last-Modified': modified, 'ETag': '"snapshot"'})
+  response.__enter__ = Mock(return_value=response)
+  response.__exit__ = Mock(return_value=False)
+  response.iter_content.return_value = [data]
+  return response
+
+
+def test_refresh_bypasses_stale_cdn_and_records_the_downloaded_snapshot(store, tmp_path):
+  install(store, tmp_path, speed=110)
+  old, current = archive_bytes(speed=110), archive_bytes(speed=120)
+  calls = []
+  def get(url, **kwargs):
+    calls.append((url, kwargs))
+    return map_response(current if parse_qs(urlparse(url).query).get('refresh') else old)
+  session = NS(get=get)
+  for _ in range(2):
+    path, source = download.fetch_archive(store, '0_0', lambda: None, lambda *args: None, session)
+    store.install(path, '0_0', source=source)
+  assert calls[0][0] != calls[1][0]  # A retry cannot reuse the preceding cache key.
+  assert all(c[1]['headers']['Cache-Control'] == 'no-cache, max-age=0' for c in calls)
+  assert offline.OfflineMaps(store.root).roads(GpsFix(.1, .1, 0., 3., 100.))[0].tags['maxspeed'] == '120.0'
+  info = download.MapStore(store.root).manifest['groups']['0_0']
+  assert info['source_url'] == f'{download.URL}/0/0.tar.gz'
+  assert info['source_modified_at'] == 1795842675
+  assert info['source_etag'] == '"snapshot"'
+  assert info['source_sha256'] == hashlib.sha256(current).hexdigest()
+  assert info['refresh_checked'] == download.REFRESH_CHECK_VERSION
+
+
+def test_older_provider_snapshot_cannot_replace_a_newer_install(store):
+  current = archive_bytes(speed=120)
+  path, source = download.fetch_archive(store, '0_0', lambda: None, lambda *args: None, NS(get=lambda *a, **kw: map_response(current)))
+  store.install(path, '0_0', source=source)
+  previous = store.manifest['groups']['0_0'].copy()
+  stale = map_response(archive_bytes(speed=110), 'Sat, 21 Nov 2026 05:14:15 GMT')
+  path, source = download.fetch_archive(store, '0_0', lambda: None, lambda *args: None, NS(get=lambda *a, **kw: stale))
+  with pytest.raises(ValueError, match='older archive'):
+    store.install(path, '0_0', source=source)
+  assert store.manifest['groups']['0_0'] == previous
+  assert offline.OfflineMaps(store.root).roads(GpsFix(.1, .1, 0., 3., 100.))[0].tags['maxspeed'] == '120.0'
+
+
+@pytest.mark.parametrize('modified', ['', 'unknown', 'Sat, 28 Nov 2026 05:11:15'])
+def test_missing_or_invalid_source_date_keeps_installed_maps(store, tmp_path, modified):
+  install(store, tmp_path, speed=120)
+  previous = store.manifest['groups']['0_0'].copy()
+  response = map_response(archive_bytes(speed=110), modified)
+  with pytest.raises(ValueError, match='Last-Modified'):
+    download.fetch_archive(store, '0_0', lambda: None, lambda *args: None, NS(get=lambda *a, **kw: response))
+  assert store.manifest['groups']['0_0'] == previous
+  response.iter_content.assert_not_called()
+
+
+def test_source_metadata_is_not_published_for_truncated_archive(store, tmp_path):
+  install(store, tmp_path, speed=110)
+  previous = store.manifest['groups']['0_0'].copy()
+  response = map_response(archive_bytes(speed=120)[:-6])
+  path, source = download.fetch_archive(store, '0_0', lambda: None, lambda *args: None, NS(get=lambda *a, **kw: response))
+  with pytest.raises((EOFError, OSError)):
+    store.install(path, '0_0', source=source)
   assert store.manifest['groups']['0_0'] == previous
 
 

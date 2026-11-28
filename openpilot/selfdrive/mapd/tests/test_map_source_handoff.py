@@ -230,3 +230,117 @@ def test_position_loss_clears_both_source_histories():
   assert service.update(None, 101.) is None
   assert service._active_tracker is None
   assert service._tracker._paths == service._offline_tracker._paths == []
+
+
+def test_endpoint_edit_reconciles_recorded_highway_source_handoffs():
+  # Public way 1568924240 in the Nov 21/28 packages: its first endpoint moved
+  # 41 m, with only 1.8 cm cross-track error. Sample inside this changed segment.
+  old = ((52.8552782, -113.6437082), (52.8724561, -113.6436958), (52.8907037, -113.6437078))
+  new = ((52.8556475, -113.6437082), *old[1:])
+  offline = osm.Road(old, {'maxspeed': '110', 'oneway': 'yes'}, 1568924240)
+  live = replace(offline, geometry=new, tags={**offline.tags, 'maxspeed': '120'}, node_ids=(1, 2, 3))
+  service, fix = fallback_service(offline, live)
+  fix = replace(fix, latitude=(new[0][0] + new[1][0]) / 2, longitude=(new[0][1] + new[1][1]) / 2)
+  for step, source in enumerate(('live', 'offline+live', 'live', 'offline+live')):
+    moved = replace(fix, timestamp=101. + step)
+    centre = moved if source == 'live' else replace(moved, latitude=moved.latitude - .02)
+    service._cache = (live,), centre, 100. + step
+    assert service.update(moved, moved.timestamp, advance=True)[1] == pytest.approx(120/3.6)
+    assert service.speed_source == source
+    assert service.speed_match.road.geometry == new
+    assert bool(service.speed_match.road.node_ids) == (source == 'live')
+    assert service.preview is None
+  assert offline.tags['maxspeed'] == '110'  # never mutate the installed map
+
+
+@pytest.mark.parametrize('end', ['start', 'end'])
+@pytest.mark.parametrize('extension', [False, True])
+def test_endpoint_overlap_is_finite_and_rechecked_without_a_new_map(end, extension):
+  offline = replace(polyline(((0, -2000), (0, 0), (0, 2000)), '110', way_id=1), node_ids=())
+  first, last = -2000, 2000
+  distance = 2040 if extension else 1960
+  if end == 'start':
+    first = -distance
+  else:
+    last = distance
+  live = replace(offline, geometry=tuple(point(0, y) for y in (first, 0, last)), tags={'maxspeed': '120'})
+  service, fix = fallback_service(offline, live)
+  roads = (offline,)
+  live_roads = (live,)
+  inside = replace(fix, latitude=point(0, -500 if end == 'start' else 500)[0])
+  outside_y = (2020 if extension else 1980) * (-1 if end == 'start' else 1)
+  outside = replace(fix, latitude=point(0, outside_y)[0])
+  corrected = service._offline_with_live_speeds(roads, live_roads, inside)
+  assert corrected[0].tags['maxspeed'] == '120' and corrected[0].geometry == live.geometry
+  assert service._offline_with_live_speeds(roads, live_roads, inside) is corrected
+  assert service._offline_with_live_speeds(roads, live_roads, outside)[0] is offline
+  assert service._offline_with_live_speeds(roads, live_roads, inside)[0].tags['maxspeed'] == '120'
+  # Moving backwards cannot make the discarded/extended tail shared coverage.
+  assert service._offline_with_live_speeds(roads, live_roads, replace(outside, bearing=180.))[0] is offline
+  unchanged_end = replace(fix, latitude=point(0, 1999 if end == 'start' else -1999)[0])
+  assert service._offline_with_live_speeds(roads, live_roads, unchanged_end)[0].tags['maxspeed'] == '120'
+
+
+@pytest.mark.parametrize('connected', [False, True])
+def test_endpoint_handoff_preview_uses_fresh_endpoint_only(connected):
+  offline = replace(polyline(((0, -2000), (0, 0), (0, 2000)), '110', way_id=1, ref='2', oneway='yes'), node_ids=())
+  live = replace(offline, geometry=tuple(point(0, y) for y in (-2000, 0, 1960)), tags={**offline.tags, 'maxspeed': '120'})
+  following = replace(polyline(((0, 1960 if connected else 2000), (0, 3000)), '60', way_id=2, ref='2', oneway='yes'), node_ids=())
+  service, fix = fallback_service(offline, live)
+  roads = offline, following
+  service._offline = SimpleNamespace(update=lambda fix, now: roads)
+  fix = replace(fix, latitude=point(0, 1850)[0])
+  assert service.update(fix, fix.timestamp, advance=True)[1] == pytest.approx(120/3.6)
+  if connected:
+    assert service.preview.speed == pytest.approx(60/3.6)
+    assert service.preview.way_id == 2
+  else:
+    assert service.preview is None
+
+
+@pytest.mark.parametrize('change', ['interior', 'parallel', 'reverse', 'direction', 'id', 'duplicate_live', 'duplicate_offline'])
+def test_endpoint_edit_cannot_reconcile_a_different_or_ambiguous_shape(change):
+  offline = replace(polyline(((0, -2000), (0, 0), (0, 2000)), '110', way_id=1), node_ids=())
+  live = replace(offline, geometry=tuple(point(0, y) for y in (-1960, 0, 2000)), tags={'maxspeed': '120'})
+  if change == 'interior':
+    live = replace(live, geometry=(live.geometry[0], point(1, 0), live.geometry[-1]))
+  elif change == 'parallel':
+    live = replace(live, geometry=tuple(point(1, y) for y in (-1960, 0, 2000)))
+  elif change == 'reverse':
+    live = replace(live, geometry=live.geometry[::-1])
+  elif change == 'direction':
+    live = replace(live, tags={**live.tags, 'oneway': 'yes'})
+  elif change == 'id':
+    live = replace(live, way_id=2)
+  service, fix = fallback_service(offline, live)
+  roads = (offline, offline) if change == 'duplicate_offline' else (offline,)
+  live_roads = (live, live) if change == 'duplicate_live' else (live,)
+  assert all(r is offline for r in service._offline_with_live_speeds(roads, live_roads, fix))
+
+
+@pytest.mark.parametrize('tags,expected', [({'maxspeed': '80'}, 80), ({}, None),
+  ({'maxspeed': '120', 'maxspeed:conditional': '30 @ wet', 'maxspeed:advisory': '80'}, None)])
+def test_endpoint_handoff_applies_lower_removed_and_unresolved_limits(tags, expected):
+  offline = replace(polyline(((0, -2000), (0, 0), (0, 2000)), '110', way_id=1), node_ids=())
+  live = replace(offline, geometry=tuple(point(0, y) for y in (-1960, 0, 2000)), tags=tags)
+  service, fix = fallback_service(offline, live)
+  sample = service.update(fix, 101.)
+  assert sample[1] == (pytest.approx(expected/3.6) if expected else None)
+  assert sample[2] is None
+  assert service.speed_source == 'offline+live'
+  # The correction has no lifetime beyond the existing live response.
+  assert service.update(replace(fix, timestamp=700.), 700.)[1] == pytest.approx(110/3.6)
+
+
+def test_endpoint_handoff_rechecks_direction_and_timed_conditions():
+  offline = replace(polyline(((0, -2000), (0, 0), (0, 2000)), '110', way_id=1), node_ids=())
+  live = replace(offline, geometry=tuple(point(0, y) for y in (-1960, 0, 2000)),
+                 tags={'maxspeed': '120', 'maxspeed:backward': '80', 'maxspeed:forward:conditional': '30 @ (Mo-Fr 08:00-09:00)'})
+  service, fix = fallback_service(offline, live)
+  clock = [datetime(2026, 10, 16, 7, 59, tzinfo=UTC)]
+  service.clock.local_time = lambda fix, now: clock[0]
+  assert service.update(fix, 101.)[1] == pytest.approx(120/3.6)
+  clock[0] = clock[0].replace(hour=8, minute=0)
+  assert service.update(fix, 101.2)[1] == pytest.approx(30/3.6)
+  service._offline_tracker.reset()
+  assert service.update(replace(fix, bearing=180., timestamp=102.), 102.)[1] == pytest.approx(80/3.6)

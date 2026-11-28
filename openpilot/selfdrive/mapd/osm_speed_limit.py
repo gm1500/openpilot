@@ -4,6 +4,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, field, replace
+from collections import Counter
 from datetime import datetime
 from email.utils import parsedate_to_datetime
 from itertools import pairwise
@@ -187,6 +188,37 @@ def same_directed_way(first: Road, second: Road) -> bool:
           len(first.geometry) == len(second.geometry) and
           all(round(a, 7) == round(b, 7) for p, q in zip(first.geometry, second.geometry, strict=True)
               for a, b in zip(p, q, strict=True)))
+
+
+def endpoint_overlap(first: Road, second: Road) -> Road | None:
+  """Prove a shared finite span when only collinear end nodes were edited."""
+  if (first.way_id <= 0 or first.way_id != second.way_id or
+      allowed_directions(first) != allowed_directions(second) or
+      len(first.geometry) < 3 or len(first.geometry) != len(second.geometry) or
+      any(round(a, 7) != round(b, 7) for p, q in zip(first.geometry[1:-1], second.geometry[1:-1], strict=True)
+          for a, b in zip(p, q, strict=True))):
+    return None
+
+  def shared_end(a, b, anchor):
+    origin = GpsFix(*anchor, None, 0., 0.)
+    u, v = offset_metres(*a, origin), offset_metres(*b, origin)
+    if math.hypot(*u) > math.hypot(*v):
+      a, b, u, v = b, a, v, u
+    length_sq = v[0]**2 + v[1]**2
+    if length_sq < 1 or math.hypot(*u) < 1:
+      return None
+    fraction = (u[0]*v[0] + u[1]*v[1]) / length_sq
+    # Both endpoints must be on the same ray from the unchanged neighbour.
+    # 10 cm accommodates packed coordinate noise, not a nearby parallel road.
+    if not 0 < fraction <= 1.000000001 or math.hypot(u[0]-fraction*v[0], u[1]-fraction*v[1]) > .1:
+      return None
+    return a
+
+  start = shared_end(first.geometry[0], second.geometry[0], first.geometry[1])
+  end = shared_end(first.geometry[-1], second.geometry[-1], first.geometry[-2])
+  if start is None or end is None:
+    return None
+  return replace(first, geometry=(start, *first.geometry[1:-1], end), node_ids=())
 
 
 class RoadTracker:
@@ -770,6 +802,8 @@ class OSMSpeedLimit:
     self._offline = OfflineWorker()
     self._offline_speed_inputs = (None, None)
     self._offline_speed_roads = ()
+    self._offline_speed_candidates = ()
+    self._offline_speed_selection = None
     self._offline_live_ids: set[int] = set()
     self.clock = ZoneClock()
     self._thread: threading.Thread | None = None
@@ -783,29 +817,50 @@ class OSMSpeedLimit:
     self.preview = None
     self._previewer = SpeedPreviewer()
 
-  def _offline_with_live_speeds(self, offline_roads: tuple[Road, ...], live_roads: tuple[Road, ...]) -> tuple[Road, ...]:
-    if offline_roads is self._offline_speed_inputs[0] and live_roads is self._offline_speed_inputs[1]:
-      return self._offline_speed_roads
-    live_by_id = {road.way_id: road for road in live_roads if road.way_id > 0}
-    combined = []
-    self._offline_live_ids = set()
-    for road in offline_roads:
-      live = live_by_id.get(road.way_id)
-      # Only reconcile the same complete, directed way. Offline packing adds
-      # floating-point noise; OSM coordinates have seven decimal places.
-      if live is not None and same_directed_way(live, road):
-        keys = {key for key in road.tags.keys() | live.tags.keys()
-                if key == 'maxspeed' or key.startswith('maxspeed:') or key in ('school_zone', 'hazard')}
-        tags = {key: value for key, value in road.tags.items() if key not in keys}
-        tags.update((key, live.tags[key]) for key in keys if key in live.tags)
-        if tags != road.tags:
-          # Preserve raw conditions/directional tags, including removals and
-          # unsupported restrictions. Reevaluate them at the current position/time.
-          road = replace(road, tags=tags)
-          self._offline_live_ids.add(road.way_id)
-      combined.append(road)
-    self._offline_speed_inputs = offline_roads, live_roads
-    self._offline_speed_roads = tuple(combined)
+  def _offline_with_live_speeds(self, offline_roads: tuple[Road, ...], live_roads: tuple[Road, ...], fix: GpsFix) -> tuple[Road, ...]:
+    if offline_roads is not self._offline_speed_inputs[0] or live_roads is not self._offline_speed_inputs[1]:
+      live_counts, offline_counts = Counter(r.way_id for r in live_roads), Counter(r.way_id for r in offline_roads)
+      live_by_id = {r.way_id: r for r in live_roads if r.way_id > 0 and live_counts[r.way_id] == offline_counts[r.way_id] == 1}
+      candidates = []
+      for road in offline_roads:
+        live = live_by_id.get(road.way_id)
+        overlap = None
+        corrected = road
+        if live is not None:
+          identical = same_directed_way(live, road)
+          if identical or (overlap := endpoint_overlap(road, live)) is not None:
+            keys = {key for key in road.tags.keys() | live.tags.keys()
+                    if key == 'maxspeed' or key.startswith('maxspeed:') or key in ('school_zone', 'hazard')}
+            tags = {key: value for key, value in road.tags.items() if key not in keys}
+            tags.update((key, live.tags[key]) for key in keys if key in live.tags)
+            if tags != road.tags or not identical:
+              # Keep raw conditions/removals. A verified endpoint edit uses the
+              # fresh shape, so preview cannot follow the discarded old tail.
+              # No live node IDs are grafted onto the offline junction graph.
+              corrected = replace(road, tags=tags, geometry=road.geometry if identical else live.geometry, node_ids=road.node_ids if identical else ())
+        lower, upper = -math.inf, math.inf
+        if overlap is not None:
+          if any(round(a, 7) != round(b, 7) for a, b in zip(road.geometry[0], live.geometry[0], strict=True)):
+            lower = 3.
+          if any(round(a, 7) != round(b, 7) for a, b in zip(road.geometry[-1], live.geometry[-1], strict=True)):
+            upper = road_nodes(overlap)[-1][1] - 3.
+        candidates.append((corrected, overlap, lower, upper))
+      self._offline_speed_inputs = offline_roads, live_roads
+      self._offline_speed_candidates = tuple(candidates)
+      self._offline_speed_selection = None
+
+    selected = []
+    for _corrected, overlap, lower, upper in self._offline_speed_candidates:
+      matches = road_candidates((overlap,), fix) if overlap is not None and fix.bearing is not None else []
+      # A clamped edited endpoint is not evidence of shared coverage. Recheck
+      # every fix in either direction; unchanged endpoints keep normal matching.
+      selected.append(overlap is None or bool(matches and lower < matches[0].along < upper))
+    selection = tuple(selected)
+    if selection != self._offline_speed_selection:
+      self._offline_speed_roads = tuple(candidate[0] if use else road
+                                       for road, candidate, use in zip(offline_roads, self._offline_speed_candidates, selection, strict=True))
+      self._offline_live_ids = {road.way_id for road, combined in zip(offline_roads, self._offline_speed_roads, strict=True) if combined is not road}
+      self._offline_speed_selection = selection
     return self._offline_speed_roads
 
   def update_network(self, network_type: str):
@@ -856,9 +911,9 @@ class OSMSpeedLimit:
         self._active_tracker = None
         return None
       # The live coverage circle can expire before the fetched way's geometry
-      # ends. Reconcile speed tags only; offline matching/coverage and the live
-      # ten-minute TTL still apply. Never synthesize junction node IDs.
-      roads = self._offline_with_live_speeds(offline_roads, roads if now - fetched_at < CACHE_TTL else ())
+      # ends. Reconcile raw speed tags and verified endpoint edits; offline
+      # coverage and the live ten-minute TTL still apply. Never add node IDs.
+      roads = self._offline_with_live_speeds(offline_roads, roads if now - fetched_at < CACHE_TTL else (), fix)
     # Publish the current match in this mapd cycle. No asynchronous grace period
     # or previous-limit hold is needed when GPS heading changes through a turn.
     # Ordinary roads don't need timezone work. Timed roads anywhere in the

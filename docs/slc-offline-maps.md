@@ -79,6 +79,8 @@ Manual bulk downloads and updates run while parked on any connected network repo
 
 Downloads preserve at least 5 GB **and** 10% of total storage for recordings. A large continent can require several GB; there is no reliable fixed size estimate in the provider catalog. Download status reports installed size. Archive paths, sizes, schema, tile bounds and gzip checksums are checked before installation. A manual download error stops the job; Download can resume the retained groups. Scheduled jobs keep progress and retry after one hour.
 
+Each archive request uses a unique refresh query and cache-revalidation headers. The fixed package URL can otherwise return an older CDN response even while the provider advertises a newer build. A valid Last-Modified header is required; its date, ETag, archive SHA-256 and refresh-policy version are recorded only after validation and atomic installation. A response older than the installed source date is rejected. This verifies the downloaded package identity and prevents a known rollback; it does not certify the age or correctness of the OSM edits inside the package.
+
 ## Automatic refreshes
 
 Choose **Daily** or **Weekly** and a weekday in Settings → SLC. Manual is the initial setting. Automatic updates refresh every fully downloaded region on **unmetered Wi-Fi while offroad**, even if Cellular Metered is off. They pause when driving starts, Wi-Fi disconnects, or the connection becomes metered. Partially downloaded regions still require an explicit Download.
@@ -86,6 +88,8 @@ Choose **Daily** or **Weekly** and a weekday in Settings → SLC. Manual is the 
 Daily uses the local calendar day. Weekly uses the most recent selected weekday, catching up at the next parked Wi-Fi connection if the device was off or away. The saved geographic timezone handles daylight-saving changes; UTC is used until a local timezone is known. An invalid system clock cannot schedule downloads. A completed manual update satisfies that period too, and overlapping regions reuse groups already refreshed during the period.
 
 Installed maps and their last successful update date remain available during replacement. Progress and the one-hour failure retry survive restart. Cancel suppresses automatic refreshes for all installed areas for the current calendar period; manual Update remains available. Selecting Manual cancels an automatic job without deleting maps. Cancel a running job before requesting another download or deletion; a rejected request never discards its progress.
+
+After upgrading from the older download policy, unchecked groups are refreshed at the next eligible scheduled opportunity even if the region was downloaded earlier that day. Resumed refresh jobs revisit unchecked completed groups and retain checked progress. Cancellation still suppresses the current period.
 
 ## Map behavior
 
@@ -115,7 +119,9 @@ cover real speed changes, unknown restrictions, ramps, crossings, ambiguous fork
 reverse way geometry and unchanged live-node requirements. Replay and unit tests
 do not replace on-device road validation.
 
-When the car leaves the live query circle, the offline matcher uses recent live speed tags for an identical way ID, complete geometry and allowed direction. Tags expire with the existing ten-minute live cache or are replaced by the next live response. Raw legal/advisory, directional and conditional tags are reconciled before matching, so schedules are reevaluated and removed or unsupported limits do not revive old offline values. Offline geometry and coverage remain required; no junction topology is inferred and nothing is written to the installed tiles. Different ways and changed geometry retain their own offline tags.
+When the car leaves the live query circle, the offline matcher uses recent live speed tags for a unique identical way ID, complete geometry and allowed direction. Endpoint-only trims or extensions are also accepted when all interior coordinates agree and the changed endpoints are collinear within 10 cm. This exception is checked on every position: the car must project at least 3 m inside each edited boundary of the shared span; unchanged endpoints retain normal matching. It uses the fresh geometry without live node IDs, so previews cannot follow a discarded old tail. Different IDs, duplicate IDs, changed interiors, reversed shapes and changed allowed directions remain excluded; general tracker-history matching still requires identical geometry.
+
+Reconciled tags expire with the existing ten-minute live cache or are replaced by the next live response. Raw legal/advisory, directional and conditional tags are reconciled before matching, so schedules are reevaluated and removed or unsupported limits do not revive old offline values. Offline coverage remains required; no junction topology is inferred and nothing is written to the installed tiles.
 
 Source, matched way ID and published limits are logged on changes as `mapd.speed_source`, including transitions to no match. `offline+live` identifies offline geometry using reconciled live speed tags. A newly fetched map is not proof that its speed tags reflect current signs.
 

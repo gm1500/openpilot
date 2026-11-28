@@ -1,5 +1,6 @@
 """Offroad, unmetered regional downloads with atomic group installation."""
 import gzip
+import hashlib
 import math
 import os
 from pathlib import Path, PurePosixPath
@@ -8,6 +9,7 @@ import shutil
 import tarfile
 import time
 import uuid
+from email.utils import parsedate_to_datetime
 
 import capnp
 import requests
@@ -25,6 +27,7 @@ MAX_ARCHIVE = 512 * 1024 * 1024
 MAX_EXPANDED = 2 * 1024 * 1024 * 1024
 RESERVE_BYTES = 5 * 1024 * 1024 * 1024
 AUTO_RETRY_SECONDS = 3600
+REFRESH_CHECK_VERSION = 1
 
 
 class DownloadPaused(Exception):
@@ -77,7 +80,11 @@ class MapStore:
   def size(self):
     return sum(group.get('bytes', 0) for group in self.manifest['groups'].values())
 
-  def install(self, archive: Path, group: str, check=lambda: None):
+  def install(self, archive: Path, group: str, check=lambda: None, *, source=None):
+    if source is not None:
+      previous_source = self.manifest['groups'].get(group, {}).get('source_modified_at', 0)
+      if source['source_modified_at'] < previous_source:
+        raise ValueError('Map provider returned an older archive; installed maps kept')
     lat, lon = map(int, group.split('_'))
     generation = uuid.uuid4().hex
     stage = self.root/'groups'/group/generation
@@ -128,6 +135,8 @@ class MapStore:
         raise ValueError('Incomplete map archive: expected 64 tiles')
       previous = self.manifest['groups'].get(group)
       info = {'generation': generation, 'bytes': total, 'downloaded_at': time.time()}  # noqa: TID251
+      if source is not None:
+        info.update(source)
       self.manifest['groups'][group] = info
       try:
         self.save()
@@ -161,13 +170,28 @@ def fetch_archive(store, group, check, progress, session=requests):
   path.parent.mkdir(exist_ok=True)
   # Restart only the interrupted archive. Completed groups survive pauses,
   # cancellations and reboots; a partial archive is never mistaken for a map.
-  with session.get(f'{URL}/{lat}/{lon}.tar.gz', stream=True, timeout=(5, 15)) as response:
+  url = f'{URL}/{lat}/{lon}.tar.gz'
+  # A plain-URL CDN hit can return last week's archive even when HEAD advertises
+  # today's build. A new cache key on every attempt also covers resumed retries;
+  # validate the single GET response, without a separate racy metadata request.
+  with session.get(f'{url}?refresh={uuid.uuid4().hex}', headers={'Cache-Control': 'no-cache, max-age=0', 'Pragma': 'no-cache'},
+                   stream=True, timeout=(5, 15)) as response:
     response.raise_for_status()
+    try:
+      modified = parsedate_to_datetime(response.headers.get('Last-Modified', ''))
+      modified_at = modified.timestamp()
+      if modified.tzinfo is None or not math.isfinite(modified_at) or modified_at <= 0:
+        raise ValueError('Invalid source date')
+    except (ValueError, TypeError, OverflowError) as error:
+      raise ValueError('Map archive has no valid Last-Modified date; installed maps kept') from error
+    source = {'source_url': url, 'source_modified_at': modified_at,
+              'source_etag': response.headers.get('ETag', ''), 'refresh_checked': REFRESH_CHECK_VERSION}
     length = int(response.headers.get('Content-Length', 0))
     if length < 0 or length > MAX_ARCHIVE:
       raise ValueError('Map archive too large')
     storage_available(store.root, length)
     received = 0
+    digest = hashlib.sha256()
     with path.open('wb') as file:
       for chunk in response.iter_content(256*1024):
         check()
@@ -176,10 +200,12 @@ def fetch_archive(store, group, check, progress, session=requests):
           raise ValueError('Map archive too large')
         storage_available(store.root, len(chunk))
         file.write(chunk)
+        digest.update(chunk)
         progress(received, length)
     if length and received != length:
       raise ValueError('Incomplete map download')
-  return path
+    source['source_sha256'] = digest.hexdigest()
+  return path, source
 
 
 def parked_group(params, wall):
@@ -202,6 +228,13 @@ class MapDownloads:
     self.job = load_json(self.job_path, None)
     self.attempt_path = store.root/'scheduled.json'
     self.attempts = load_json(self.attempt_path, {})
+    if self.job and (self.job.get('automatic') or self.job.get('refresh_all')):
+      # A job started by an older build may have marked a cached download done.
+      # Keep verified progress; revisit only groups fetched without this policy.
+      done = [g for g in self.job['done'] if self.store.manifest['groups'].get(g, {}).get('refresh_checked') == REFRESH_CHECK_VERSION]
+      if done != self.job['done']:
+        self.job['done'] = done
+        self.save()
 
   def save(self):
     atomic_json(self.job_path, self.job)
@@ -212,7 +245,8 @@ class MapDownloads:
     groups = region_groups(region)
     installed = self.store.manifest['groups']
     done = [g for g in groups if g in installed and
-            (not update or period is not None and installed[g].get('downloaded_at', 0) >= period)]
+            (not update or period is not None and installed[g].get('downloaded_at', 0) >= period and
+             installed[g].get('refresh_checked') == REFRESH_CHECK_VERSION)]
     self.job = {'region': region, 'groups': groups, 'done': done, 'automatic': period is not None,
                 'refresh_all': update or not done}
     # Keep the last successful update while refreshing. Existing maps stay
@@ -231,7 +265,12 @@ class MapDownloads:
     if self.job is not None or period is None:
       return
     for region, info in self.store.manifest['regions'].items():
-      if info.get('complete') and max(info.get('updated_at', 0), self.attempts.get(region, 0)) < period:
+      updated, attempted = info.get('updated_at', 0), self.attempts.get(region, 0)
+      # Migrate a successful legacy refresh even if it ran earlier today. A
+      # later cancellation still suppresses refresh until the next period.
+      unchecked = any(self.store.manifest['groups'].get(g, {}).get('refresh_checked') != REFRESH_CHECK_VERSION for g in info['groups'])
+      policy_due = unchecked and attempted < updated
+      if info.get('complete') and (max(updated, attempted) < period or policy_due):
         self.start(region, update=True, period=period, wall=wall)
         return
 
@@ -373,9 +412,9 @@ def main():
         status('Download complete')
         continue
       status('Downloading')
-      archive = fetch_archive(store, group, check, progress)
+      archive, source = fetch_archive(store, group, check, progress)
       status('Checking maps')
-      store.install(archive, group, check)
+      store.install(archive, group, check, source=source)
       archive.unlink(missing_ok=True)
       downloads.complete_group(group)
     except DownloadCancelled:

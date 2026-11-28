@@ -58,7 +58,8 @@ def manager(params, tmp_path, monkeypatch):
   store = download.MapStore(tmp_path/'maps')
   old = stamp('2026-10-10T12:00:00-06:00')
   store.manifest['regions'] = {r: {'groups': g, 'complete': True, 'updated_at': old} for r, g in groups.items()}
-  store.manifest['groups'] = {g: {'downloaded_at': old, 'generation': 'a'*32} for g in ('0_0', '0_2', '0_4')}
+  store.manifest['groups'] = {g: {'downloaded_at': old, 'generation': 'a'*32, 'refresh_checked': download.REFRESH_CHECK_VERSION}
+                              for g in ('0_0', '0_2', '0_4')}
   store.save()
   return download.MapDownloads(store, params)
 
@@ -87,6 +88,47 @@ def test_recent_manual_update_satisfies_schedule_and_shared_groups_are_reused(ma
   manager.schedule(now+1)
   assert manager.job['region'] == 'nation.US'
   assert manager.job['done'] == ['0_2']
+
+
+def test_legacy_cached_download_today_gets_one_checked_refresh(manager):
+  now = stamp('2026-10-21T12:00:00-06:00')
+  manager.store.manifest['regions']['nation.US']['complete'] = False
+  manager.store.manifest['regions']['nation.CA']['updated_at'] = now
+  manager.attempts['nation.CA'] = now - 60
+  for info in manager.store.manifest['groups'].values():
+    info['downloaded_at'] = now
+    info.pop('refresh_checked')
+  manager.schedule(now + 1)
+  assert manager.job['region'] == 'nation.CA' and manager.job['done'] == []
+  for group in manager.job['groups']:
+    manager.store.manifest['groups'][group]['refresh_checked'] = download.REFRESH_CHECK_VERSION
+    manager.complete_group(group)
+  manager.finish(now + 60)
+  manager.schedule(now + 120)
+  assert manager.job is None
+
+
+def test_legacy_refresh_migration_respects_cancellation(manager):
+  now = stamp('2026-10-21T12:00:00-06:00')
+  for info in manager.store.manifest['groups'].values():
+    info.pop('refresh_checked')
+  manager.schedule(now)
+  manager.cancel(now + 1)
+  restarted = download.MapDownloads(manager.store, manager.params)
+  restarted.schedule(now + 2)
+  assert restarted.job is None
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_resumed_refresh_rechecks_only_legacy_done_groups(manager, automatic):
+  now = stamp('2026-10-21T12:00:00-06:00')
+  manager.start('nation.CA', update=True, period=now if automatic else None, wall=now)
+  manager.job['done'] = ['0_0', '0_2']
+  manager.store.manifest['groups']['0_0'].pop('refresh_checked')
+  manager.save()
+  restarted = download.MapDownloads(manager.store, manager.params)
+  assert restarted.job['done'] == ['0_2']
+  assert restarted.next_group(now) == '0_0'
 
 
 @pytest.mark.parametrize('legacy_job', [False, True])
@@ -189,7 +231,7 @@ def test_wifi_to_unmetered_cellular_handoff_interrupts_automatic_body(manager, m
   # Exercise the network handoff independently of the test host's free space.
   monkeypatch.setattr(download, 'storage_available', lambda *args: None)
   sm = NetworkSM('wifi')
-  response = Mock(headers={'Content-Length': '6'})
+  response = Mock(headers={'Content-Length': '6', 'Last-Modified': 'Sat, 28 Nov 2026 05:11:15 GMT'})
   response.__enter__ = Mock(return_value=response)
   response.__exit__ = Mock(return_value=False)
   def chunks():
