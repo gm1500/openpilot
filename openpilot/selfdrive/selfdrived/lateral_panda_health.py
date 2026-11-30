@@ -15,6 +15,10 @@ Keep the exact witnessed history, not a list of permitted counts or error codes.
 Changed driving-bus history, stale evidence or a bus fault discards this
 allowance permanently for the host instance. This establishes preexisting
 history, not its original cause.
+The first parked ELM-to-GM handoff may briefly retain a declining CAN2 receive
+error counter. Preserve the prior history for at most one second while it
+recovers, but do not qualify steering until the counter is zero and the normal
+two-second clean observation completes.
 SelfdriveD's armed-AOL fault latch requires explicit driver rearming after
 readiness is lost.
 """
@@ -27,6 +31,7 @@ from openpilot.selfdrive.selfdrived.always_on_lateral import lateral_safety_supp
 
 QUALIFY_SECONDS = 2.
 MAX_SAMPLE_GAP = .3
+HANDOFF_RECOVERY_SECONDS = 1.  # bounded startup handoff, never an onroad recovery window
 CAN_INTERRUPT_RATE = 16000  # matching Panda's stm32h7_config.h
 GM_AOL_PARAM = int(GMSafetyFlags.HW_CAM | GMSafetyFlags.HW_CAM_LONG |
                    GMSafetyFlags.SILVERADO_TORQUE | GMSafetyFlags.LATERAL_ONLY)
@@ -64,12 +69,13 @@ def _legacy_driving_history(history):
           all(error in NO_ERROR for bus in history for error in bus[2:]))
 
 
-def _driving_bus_clean(bus, *, total_errors=0, rx_lost=0, history=None):
+def _driving_bus_clean(bus, *, total_errors=0, rx_lost=0, history=None, receive_error_count=0):
   history_clear = (_driving_bus_history(bus) == history if history is not None else
                    bus.totalErrorCnt == total_errors and bus.totalRxLostCnt == rx_lost and
                    bus.lastStoredError in NO_ERROR and bus.lastDataStoredError in NO_ERROR)
-  errors_clear = (history_clear and
-                  all(getattr(bus, field) == 0 for field in ERROR_COUNTERS if field not in ('totalErrorCnt', 'totalRxLostCnt')))
+  errors_clear = (history_clear and bus.receiveErrorCnt == receive_error_count and
+                  all(getattr(bus, field) == 0 for field in ERROR_COUNTERS
+                      if field not in ('receiveErrorCnt', 'totalErrorCnt', 'totalRxLostCnt')))
   return (not (bus.busOff or bus.errorWarning or bus.errorPassive) and bus.totalRxCnt > 0 and
           errors_clear and
           all(getattr(bus, field) < CAN_INTERRUPT_RATE for field in IRQ_FIELDS) and
@@ -90,6 +96,9 @@ class LateralPandaHealth:
     self._buses_progressing = False
     self._seen_gm = False
     self._parked_in_elm = False
+    self._handoff_recovery_since = None
+    self._handoff_recovery_sample = None
+    self._handoff_receive_errors = 0
     self._reset()
 
   def _observe_startup(self, pandas, sample_time, parked):
@@ -116,12 +125,31 @@ class LateralPandaHealth:
       self._startup_history = None
       return
 
+    receive_errors = ps.canState2.receiveErrorCnt
+    if not elm and not self._seen_gm and receive_errors and self._parked_in_elm and parked:
+      self._handoff_recovery_since = self._handoff_recovery_sample = sample_time
+      self._handoff_receive_errors = receive_errors
+    recovering = self._handoff_recovery_since is not None
+    if recovering:
+      distinct = sample_time != self._handoff_recovery_sample
+      if (elm or not parked or sample_time - self._handoff_recovery_since > HANDOFF_RECOVERY_SECONDS or
+          (sample_time != self._startup_time and not (rx[0] > self._startup_rx[0] and rx[1] > self._startup_rx[1])) or
+          (distinct and receive_errors and receive_errors >= self._handoff_receive_errors) or
+          (not distinct and receive_errors != self._handoff_receive_errors)):
+        self._startup_history = None
+        return
+      self._handoff_recovery_sample = sample_time
+      self._handoff_receive_errors = receive_errors
+      if not receive_errors:
+        self._handoff_recovery_since = None
+
     if (not _diagnostic_fault_only(ps) or ps.harnessStatus.raw != self._startup_harness or
         not (ps.ignitionCan or ps.ignitionLine) or not _integrity_clear(ps) or
         (elm and (self._seen_gm or ps.safetyParam != 1)) or
         (not elm and (ps.safetyModel != car.CarParams.SafetyModel.gm or ps.safetyParam != GM_AOL_PARAM)) or
         not _driving_bus_clean(ps.canState0, history=self._startup_history[0]) or
-        not _driving_bus_clean(ps.canState2, history=self._startup_history[1])):
+        not _driving_bus_clean(ps.canState2, history=self._startup_history[1],
+                               receive_error_count=receive_errors if recovering else 0)):
       self._startup_history = None
       return
     if sample_time != self._startup_time:

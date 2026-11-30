@@ -604,3 +604,114 @@ def test_changed_retained_error_history_cannot_be_bypassed_by_driver_rearm(retai
   for i, ready in enumerate(check_with_rx(health, cp, ps, start=102.2)):
     state.update(**(args | {'rearm': i == 21}), ready=ready, now=102.2 + i / 10)
     assert state.suspended and not state.requested and not state.active
+
+
+def handoff_sample(health, cp, ps, time, receive_errors, *, parked=True, progressing=(True, True)):
+  ps.canState2.receiveErrorCnt = receive_errors
+  for bus, progress in zip((ps.canState0, ps.canState2), progressing, strict=True):
+    bus.totalRxCnt += 20 if progress else 0
+  return health.check(cp, [ps], time, True, parked=parked)
+
+
+def test_e8_parked_handoff_preserves_history_but_never_qualifies_during_receive_error_recovery(inputs):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 1, can0_loss=1)
+  # E8's first GM samples: REC decayed to zero during the parked handoff.
+  for i, errors in enumerate((66, 46, 30, 11, 0)):
+    assert not handoff_sample(health, cp, ps, 100. + i / 10, errors)
+    for _ in range(5):
+      assert not health.check(cp, [ps], 100. + i / 10, True, parked=True)
+  assert check_with_rx(health, cp, ps, start=100.4) == [False] * 20 + [True, True]
+  assert (ps.canState0.totalErrorCnt, ps.canState0.totalRxLostCnt) == (1, 1)
+  assert (ps.canState2.totalErrorCnt, ps.canState2.totalRxLostCnt) == (0, 1)
+
+
+@pytest.mark.parametrize('change', ['plateau', 'increase', 'changed_duplicate', 'drive', 'timeout', 'zero_after_timeout',
+                                    'can0_stalls', 'can2_stalls', 'stale', 'gap', 'harness', 'panda_restart',
+                                    'new_loss', 'stored_error', 'current_error', 'warning', 'passive', 'bus_off',
+                                    'can0_receive_error', 'transmit_error', 'reset', 'transport_error', 'extra_fault', 'elm_again'])
+def test_handoff_recovery_cannot_preserve_history_through_other_errors_or_missing_evidence(inputs, change):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 1, can0_loss=1)
+  assert not handoff_sample(health, cp, ps, 100., 66)
+  time, errors, parked, progressing = 100.1, 46, True, (True, True)
+  if change == 'plateau':
+    errors = 66
+  elif change == 'increase':
+    errors = 67
+  elif change == 'changed_duplicate':
+    time = 100.
+  elif change == 'drive':
+    parked = False
+  elif change in ('timeout', 'zero_after_timeout'):
+    for i in range(1, 11):
+      assert not handoff_sample(health, cp, ps, 100. + i / 10, 66 - i)
+    time, errors = 101.1, 0 if change == 'zero_after_timeout' else 55
+  elif change in ('can0_stalls', 'can2_stalls'):
+    progressing = (change != 'can0_stalls', change != 'can2_stalls')
+  elif change == 'stale':
+    assert not health.check(cp, [ps], 100., False, parked=True)
+  elif change == 'gap':
+    time = 100.31
+  elif change == 'harness':
+    ps.harnessStatus = 'flipped'
+  elif change == 'panda_restart':
+    ps.uptime = 1
+  elif change == 'new_loss':
+    ps.canState2.totalRxLostCnt += 1
+  elif change == 'stored_error':
+    ps.canState2.lastStoredError = 'formError'
+  elif change == 'current_error':
+    ps.canState2.lastError = 'formError'
+  elif change == 'warning':
+    ps.canState2.errorWarning = True
+  elif change == 'passive':
+    ps.canState2.errorPassive = True
+  elif change == 'bus_off':
+    ps.canState2.busOff = True
+  elif change == 'can0_receive_error':
+    ps.canState0.receiveErrorCnt = 1
+  elif change == 'transmit_error':
+    ps.canState2.transmitErrorCnt = 1
+  elif change == 'reset':
+    ps.canState2.canCoreResetCnt = 1
+  elif change == 'transport_error':
+    ps.spiErrorCount = 1
+  elif change == 'extra_fault':
+    ps.faults = ['interruptRateCan2', 'relayMalfunction']
+  elif change == 'elm_again':
+    ps.safetyModel, ps.safetyParam = 'elm327', 1
+  assert not handoff_sample(health, cp, ps, time, errors, parked=parked, progressing=progressing)
+  assert health._startup_history is None
+
+
+@pytest.mark.parametrize('before', ['clean_first_gm', 'recovered', 'qualified'])
+def test_receive_error_recovery_is_only_the_first_parked_gm_handoff(inputs, before):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 1, can0_loss=1)
+  if before == 'clean_first_gm':
+    assert not handoff_sample(health, cp, ps, 100., 0)
+    start = 100.1
+  else:
+    assert not handoff_sample(health, cp, ps, 100., 66)
+    assert not handoff_sample(health, cp, ps, 100.1, 0)
+    start = 100.2
+    if before == 'qualified':
+      assert check_with_rx(health, cp, ps, start=100.1)[-1]
+      start = 102.3
+  assert not handoff_sample(health, cp, ps, start, 1)
+  ps.canState2.receiveErrorCnt = 0
+  assert not any(check_with_rx(health, cp, ps, start=start + .1))
+
+
+@pytest.mark.parametrize('parked_elm,parked_gm', [(False, True), (True, False), (False, False)])
+def test_handoff_recovery_needs_verified_park_before_and_during_handoff(inputs, parked_elm, parked_gm):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 1, can0_loss=1, parked=parked_elm)
+  assert not handoff_sample(health, cp, ps, 100., 66, parked=parked_gm)
+  ps.canState2.receiveErrorCnt = 0
+  assert not any(check_with_rx(health, cp, ps, start=100.1))
