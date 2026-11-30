@@ -124,7 +124,8 @@ def draw_e2e_button(rect, state, progress=0., pressed=False):
   center = rl.Vector2(rect.x + rect.width / 2, rect.y + rect.height / 2)
   rl.draw_circle(int(center.x), int(center.y), rect.width / 2, background)
   # Preserve the original comma button's 192 px circle and 144 px mode asset.
-  name = 'experimental.png' if state.requested or state.active else 'chffr_wheel.png'
+  # Show the driver's selected mode; SLC's automatic E2E fallback does not change it.
+  name = 'experimental.png' if state.requested else 'chffr_wheel.png'
   icon = gui_app.texture('icons/' + name, round(144 * scale), round(144 * scale))
   rl.draw_texture_ex(icon, rl.Vector2(center.x - icon.width / 2, center.y - icon.height / 2), 0., 1., mode_color)
   if hands_color is not None:

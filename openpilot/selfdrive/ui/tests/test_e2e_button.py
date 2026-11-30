@@ -167,6 +167,24 @@ def test_preference_never_fakes_active_control(widget):
   assert button.read_button_state(widget.ui, 100.).active and not button.read_button_state(widget.ui, 100.).requested
 
 
+@pytest.mark.parametrize('requested,runtime_active,asset', [
+  (False, False, 'chffr_wheel.png'),
+  (False, True, 'chffr_wheel.png'),  # SLC fallback keeps the selected Chill icon.
+  (True, False, 'experimental.png'),  # Explicit E2E remains selected before engagement.
+  (True, True, 'experimental.png'),
+])
+def test_mode_icon_preserves_manual_selection_during_automatic_e2e(widget, requested, runtime_active, asset):
+  widget.ui.experimental_mode = requested
+  widget.sm['selfdriveState'].experimentalMode = runtime_active
+  widget.sm['carControl'].longActive = runtime_active
+  state = button.read_button_state(widget.ui, 100.)
+  assert state.active is runtime_active
+  app = NS(texture=Mock(return_value=NS(width=144, height=144)))
+  with patch.object(button, 'gui_app', app), patch.object(button.rl, 'draw_circle'), patch.object(button.rl, 'draw_texture_ex'):
+    button.draw_e2e_button(rl.Rectangle(0, 0, 192, 192), state)
+  app.texture.assert_called_once_with('icons/' + asset, 144, 144)
+
+
 @pytest.mark.parametrize('invalid', ['invalid', 'old_frame', 'stale_receive', 'stale_publish', 'future_publish', 'offroad'])
 def test_stale_control_does_not_show_aol_active(widget, invalid):
   widget.ui.always_on_lateral = True
