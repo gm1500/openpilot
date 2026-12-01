@@ -251,8 +251,8 @@ class TestLongitudinalModes(unittest.TestCase):
     lead.present, lead.modelProb, lead.dRel, lead.vLead = True, .99, 30., 10.
     self.planner = LongitudinalPlanner(self.cp, init_v=20.)
     plan = self.tick()
-    # Upstream hasLead describes the primary slot; both slots still constrain MPC.
-    self.assertFalse(plan.hasLead)
+    # Upstream now reports either tracked lead, including the second slot.
+    self.assertTrue(plan.hasLead)
     self.assertEqual(str(plan.longitudinalPlanSource), 'lead1')
     self.assertLess(plan.aTarget, no_lead_accel)
     self.assertLess(self.planner.mpc.params[0, 2], no_lead_obstacle[0])
@@ -269,7 +269,7 @@ class TestLongitudinalModes(unittest.TestCase):
         self.planner = LongitudinalPlanner(self.cp, init_v=20.)
         plan = self.tick()
         self.assertFalse(plan.slcE2eFallback)
-        self.assertFalse(plan.hasLead)
+        self.assertTrue(plan.hasLead)
         np.testing.assert_allclose(self.planner.mpc.params[:, 2], tracked_obstacle)
         np.testing.assert_allclose(plan.accels, tracked_accels)
         self.assertAlmostEqual(plan.aTarget, tracked_target)

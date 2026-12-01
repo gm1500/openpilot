@@ -10,7 +10,7 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
 from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, rounded_triangle
 from openpilot.selfdrive.ui.onroad.lane_policy_style import boundary_colors
-from openpilot.selfdrive.ui.onroad.model_stop import ModelStop, PATH_HALF_WIDTH
+from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
 from openpilot.selfdrive.ui.onroad.stop_bar import draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import StopBarPresentation, stop_bar_fade_allowed
 from openpilot.system.ui.lib.application import gui_app, FontWeight
@@ -53,7 +53,6 @@ class ModelRenderer(Widget):
     self._road_edge_stds = np.zeros(2, dtype=np.float32)
     self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
     self._path_offset_z = HEIGHT_INIT[0]
-    self._path_half_width = PATH_HALF_WIDTH
     self._model_stop = ModelStop(Params().get("ModelStopFrontOffset", return_default=True))
     self._stop_bar = StopBarPresentation(1 / gui_app.target_fps)
 
@@ -203,7 +202,7 @@ class ModelRenderer(Widget):
 
     max_idx = self._get_path_length_idx(path_x_array, max_distance)
     self._path.projected_points = self._map_line_to_polygon(
-      self._path.raw_points, self._path_half_width, self._path_offset_z, max_idx, max_distance, allow_invert=False
+      self._path.raw_points, 0.9, self._path_offset_z, max_idx, max_distance, allow_invert=False
     )
 
     self._update_path_gradient()
