@@ -834,7 +834,11 @@ struct SelfdriveState {
   alwaysOnLateralRequested @15 :Bool; # fresh host readiness request; not cruise engagement
   alwaysOnLateralActive @16 :Bool; # request acknowledged by the independent Panda lateral gate
   alwaysOnLateralSuspended @17 :Bool; # brake/gear pause or Cancel/fault latch
-  alwaysOnLateralFaulted @18 :Bool; # latched host fault/Cancel; distinct from a benign brake/gear pause
+  alwaysOnLateralFaulted @18 :Bool; # latched host fault; distinct from a benign brake/gear pause
+  alwaysOnLateralRearming @19 :Bool; # clean countdown or bounded firmware handshake
+  alwaysOnLateralRearmRequest @20 :Bool; # one qualified transient-fault recovery attempt
+  alwaysOnLateralSteerWhenBraking @21 :Bool;
+  alwaysOnLateralMinSpeedKph @22 :Float32;
 
   enum AudibleAlert {
     none @0;

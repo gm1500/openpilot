@@ -248,7 +248,7 @@ void send_peripheral_state(Panda *panda, PubMaster *pm) {
 }
 
 void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onroad, bool spoofing_started,
-                         bool lateral_requested, bool lateral_enabled, bool lateral_fault) {
+                         bool lateral_requested, bool lateral_enabled, bool lateral_fault, bool lateral_rearm, bool lateral_braking) {
   auto ignition_opt = send_panda_states(pm, panda, is_onroad, spoofing_started);
   if (!ignition_opt) {
     LOGE("Failed to get ignition_opt");
@@ -257,7 +257,9 @@ void process_panda_state(Panda *panda, PubMaster *pm, bool engaged, bool is_onro
 
   const bool lateral_onroad = is_onroad && *ignition_opt;
   panda->send_heartbeat(engaged, lateral_onroad && lateral_requested, lateral_onroad && lateral_enabled,
-                       lateral_onroad && lateral_enabled && lateral_fault);
+                       lateral_onroad && lateral_enabled && lateral_fault,
+                       lateral_onroad && lateral_enabled && lateral_requested && !lateral_fault && lateral_rearm,
+                       lateral_onroad && lateral_enabled && lateral_braking);
 }
 
 void process_peripheral_state(Panda *panda, PubMaster *pm, bool no_fan_control, bool is_onroad) {
@@ -388,7 +390,10 @@ void pandad_run(Panda *panda) {
       // Preserve a real fault across a selfdrived restart. Merely withdrawing
       // readiness would keep renewing the firmware lease and lose the host latch.
       const bool lateral_fault = !fresh_selfdrive || ss.getAlwaysOnLateralFaulted();
-      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started, lateral_requested, lateral_enabled, lateral_fault);
+      const bool lateral_rearm = fresh_selfdrive && ss.getAlwaysOnLateralRearmRequest();
+      const bool lateral_braking = fresh_selfdrive && ss.getAlwaysOnLateralSteerWhenBraking();
+      process_panda_state(panda, &pm, engaged, is_onroad, spoofing_started, lateral_requested, lateral_enabled, lateral_fault,
+                          lateral_rearm, lateral_braking);
       panda_safety.configureSafetyMode(is_onroad);
     }
 

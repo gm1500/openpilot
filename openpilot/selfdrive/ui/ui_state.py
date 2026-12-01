@@ -334,7 +334,7 @@ class UIState:
 
   def set_lane_policy_enabled(self, enabled: bool) -> None:
     """Persist the HUD selector and update its in-memory state immediately."""
-    self.params.put_bool("LanePolicyEnabled", enabled)
+    self.params.put_bool("LanePolicyEnabled", enabled, block=True)
     self.lane_policy_enabled = enabled
 
   def set_experimental_mode(self, enabled: bool) -> None:

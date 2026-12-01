@@ -4,6 +4,7 @@ from enum import IntEnum
 from collections.abc import Callable
 from openpilot.selfdrive.ui.layouts.settings.developer import DeveloperLayout
 from openpilot.selfdrive.ui.layouts.settings.device import DeviceLayout
+from openpilot.selfdrive.ui.layouts.settings.aol import AOLLayout
 from openpilot.selfdrive.ui.layouts.settings.sentry import SentryLayout
 from openpilot.selfdrive.ui.layouts.settings.slc import SLCLayout
 from openpilot.selfdrive.ui.layouts.settings.firehose import FirehoseLayout
@@ -41,6 +42,7 @@ class PanelType(IntEnum):
   DEVELOPER = 5
   SENTRY = 6
   SLC = 7
+  AOL = 8
 
 
 @dataclass
@@ -66,6 +68,7 @@ class SettingsLayout(Widget):
       PanelType.SOFTWARE: PanelInfo(tr_noop("Software"), SoftwareLayout()),
       PanelType.FIREHOSE: PanelInfo(tr_noop("Firehose"), FirehoseLayout()),
       PanelType.DEVELOPER: PanelInfo(tr_noop("Developer"), DeveloperLayout()),
+      PanelType.AOL: PanelInfo(tr_noop("AOL"), AOLLayout()),
       PanelType.SLC: PanelInfo(tr_noop("SLC"), SLCLayout()),
       PanelType.SENTRY: PanelInfo(tr_noop("Sentry"), SentryLayout()),
     }

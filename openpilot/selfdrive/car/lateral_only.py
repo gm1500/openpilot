@@ -11,8 +11,8 @@ from opendbc.car.structs import car
 SILVERADO_AOL_MIN_STEER_SPEED = struct.unpack('<f', struct.pack('<f', 10 * CV.KPH_TO_MS))[0]
 
 
-def lateral_only_speed_available(CP, CS):
-  if not math.isfinite(CS.vEgo):
+def lateral_only_speed_available(CP, CS, min_speed_kph=0.):
+  if not math.isfinite(CS.vEgo) or not math.isfinite(min_speed_kph) or CS.vEgo < max(0., min_speed_kph) * CV.KPH_TO_MS - 1e-6:
     return False
 
   gm_aol_flags = GMSafetyFlags.HW_CAM | GMSafetyFlags.HW_CAM_LONG | GMSafetyFlags.SILVERADO_TORQUE | GMSafetyFlags.LATERAL_ONLY

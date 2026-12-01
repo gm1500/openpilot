@@ -214,6 +214,8 @@ def ready_selfdrived(monkeypatch):
   sd._retained_aol_fault_warnings = set()
   sd.lateral_panda_health = LateralPandaHealth()
   sd.always_on_lateral_enabled = True
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd.aol_settings = AOLSettings()
   sd.car_state_mono_time, sd.car_state_received, sd.car_state_valid = 100., True, True
   CS = car.CarState.new_message(canValid=True, gearShifter='drive', vEgo=20.)
   CS.cruiseState.available = True
@@ -387,7 +389,7 @@ def test_selfdrived_faults_never_activate_lateral_only(monkeypatch, fault):
   assert not sd.always_on_lateral.requested and not sd.always_on_lateral.active
 
 
-@pytest.mark.parametrize('condition,steering', [('ready', True), ('brake', False), ('reverse', False),
+@pytest.mark.parametrize('condition,steering', [('ready', True), ('brake', False), ('brake_opt_in', True), ('custom_min_speed', False), ('reverse', False),
                                               ('stale_state', False), ('stale_car', False), ('not_acknowledged', False),
                                               ('below_aol_speed', False), ('at_aol_speed', True), ('cruise_below_aol_speed', True)])
 def test_controlsd_aol_activation_gates_preserve_cruise_separation(monkeypatch, condition, steering):
@@ -406,8 +408,11 @@ def test_controlsd_aol_activation_gates_preserve_cruise_separation(monkeypatch, 
   sd.sm.valid = dict.fromkeys(sd.sm, True)
   sd.sm.logMonoTime = {service: int(100e9) for service in sd.sm}
   sd.sm.recv_time = dict.fromkeys(sd.sm, 100.0)
-  if condition == 'brake':
+  if condition in ('brake', 'brake_opt_in'):
     CS.brakePressed = True
+    ss.alwaysOnLateralSteerWhenBraking = condition == 'brake_opt_in'
+  elif condition == 'custom_min_speed':
+    ss.alwaysOnLateralMinSpeedKph = 80.
   elif condition == 'reverse':
     CS.gearShifter = 'reverse'
   elif condition == 'stale_state':
@@ -570,6 +575,8 @@ def test_aol_off_on_toggle_rearms_only_when_ready(monkeypatch, fault_cleared):
   assert not sd.always_on_lateral.active
   CS.steerFaultTemporary = not fault_cleared
   sd.always_on_lateral_enabled = True
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd.aol_settings = AOLSettings()
   alert_step(sd, CS)
   assert sd.always_on_lateral.active is fault_cleared
   assert sd.always_on_lateral.requested is fault_cleared
@@ -709,3 +716,107 @@ def test_aol_cancel_keeps_normal_nonblocking_warning_events(monkeypatch, event):
     assert alert.alert_type == f'{EVENT_NAME[event]}/{ET.WARNING}'
     assert alert.audible_alert == EVENTS[event][ET.WARNING].audible_alert
     assert not sd._retained_aol_fault_warnings
+
+
+def recovering_state():
+  state = step(AlwaysOnLateralState())
+  step(state, now=10.01, ready=False, recoverable_fault=True, firmware_allowed=False)
+  assert state.suspended and not state.active
+  return state
+
+
+def clean_countdown(state, start=11., **kwargs):
+  for i in range(301):
+    step(state, now=start+i*.01, firmware_suspended=True, firmware_allowed=False, **kwargs)
+  return state
+
+
+def test_transient_recovery_countdown_and_firmware_ack():
+  state = recovering_state()
+  step(state, now=11., firmware_suspended=True, firmware_allowed=False)
+  assert state.rearming and state.suspended and not state.rearm_request and not state.requested
+  clean_countdown(state)
+  assert state.rearm_request and state.requested and not state.active
+  step(state, now=14.01)
+  assert state.active and not state.rearming and not state.rearm_request
+
+
+def test_recovery_timeout_does_not_repeat_and_immediate_recurrence_requires_driver():
+  state = clean_countdown(recovering_state())
+  for i in range(1, 502):
+    step(state, now=14+i*.01, firmware_suspended=True, firmware_allowed=False)
+  assert state.suspended and not state.rearming and not state.requested
+  step(state, now=20., rearm=True)
+  assert state.active
+  state = clean_countdown(recovering_state())
+  step(state, now=14.01)
+  step(state, now=14.02, ready=False, recoverable_fault=True, firmware_allowed=False)
+  clean_countdown(state, start=15.)
+  assert state.suspended and not state.rearming
+
+
+@pytest.mark.parametrize('gate', ['ready', 'supported'])
+def test_independent_fault_cancels_transient_recovery(gate):
+  state = recovering_state()
+  step(state, now=10.02, **{gate: False})
+  clean_countdown(state)
+  assert state.suspended and not state.rearming and not state.rearm_request
+
+
+@pytest.mark.parametrize('gate', ['paused', 'speed_available', 'recovery_allowed'])
+def test_pause_speed_and_pedals_restart_recovery_countdown(gate):
+  state = recovering_state()
+  for i in range(200):
+    step(state, now=11+i*.01, firmware_suspended=True, firmware_allowed=False)
+  step(state, now=13., firmware_suspended=True, firmware_allowed=False, **{gate: gate == 'paused'})
+  assert not state.rearming and not state.rearm_request
+  clean_countdown(state, start=14.)
+  assert state.rearm_request
+
+
+def test_sample_gap_cannot_count_as_clean_recovery_time():
+  state = recovering_state()
+  step(state, now=11., firmware_suspended=True, firmware_allowed=False)
+  step(state, now=30., firmware_suspended=True, firmware_allowed=False)
+  assert state.suspended and state.rearming and not state.rearm_request
+
+
+@pytest.mark.parametrize('fault', ['espActive', 'espDisabled', 'steerFaultTemporary'])
+def test_selfdrived_classifies_only_isolated_transient_vehicle_faults(monkeypatch, fault):
+  sd, CS = ready_selfdrived(monkeypatch)
+  sd.update_always_on_lateral(CS)
+  setattr(CS, fault, True)
+  sd.update_always_on_lateral(CS)
+  assert sd.always_on_lateral.suspended and sd.always_on_lateral._recoverable
+  sd.events.add(EventName.commIssue)
+  sd.update_always_on_lateral(CS)
+  assert not sd.always_on_lateral._recoverable
+
+
+@pytest.mark.parametrize('braking', [False, True])
+def test_selfdrived_brake_preference_preserves_gear_and_fault_gates(monkeypatch, braking):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = ready_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(steer_when_braking=braking)
+  sd.update_always_on_lateral(CS)
+  CS.brakePressed = True
+  sd.events.add(EventName.pedalPressed)
+  sd.update_always_on_lateral(CS)
+  assert sd.always_on_lateral.active is braking
+  assert not sd.enabled
+  CS.gearShifter = 'reverse'
+  sd.events.add(EventName.reverseGear)
+  sd.update_always_on_lateral(CS)
+  assert not sd.always_on_lateral.active
+  assert not sd.always_on_lateral.suspended
+
+
+def test_saved_speed_threshold_pauses_without_fault(monkeypatch):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = ready_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(min_speed_kph=80.)
+  sd.update_always_on_lateral(CS)  # 72 km/h
+  assert not sd.always_on_lateral.requested and not sd.always_on_lateral.suspended
+  CS.vEgo = 81 * CV.KPH_TO_MS
+  sd.update_always_on_lateral(CS)
+  assert sd.always_on_lateral.active

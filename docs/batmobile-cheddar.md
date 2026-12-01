@@ -149,7 +149,13 @@ engaging cruise. It is supported only on the camera-long GM Sierra/Silverado
 configuration carrying the new safety flag and matching Panda firmware.
 Older firmware or another safety configuration cannot grant AOL permission.
 
-The Sierra/Silverado AOL steering floor is 10 km/h. Below it, AOL withdraws its
+The AOL page contains Always on Steering, Steer when braking (default OFF), and
+Steer above (default 10 km/h). The speed control uses +/- 5 in the selected
+display units and stores the physical speed in km/h; changing units alone never
+changes the threshold. The old Toggles-page AOL entry has moved here.
+
+The Sierra/Silverado AOL steering floor is the greater of 10 km/h and the saved
+threshold. Below it, AOL withdraws its
 request and the hands show grey with a bright outline unless paused or suspended,
 which retains the orange indication. Crossing back above the
 floor can resume AOL without a toggle, provided the other readiness checks pass
@@ -157,16 +163,28 @@ and a fault has not suspended it. This floor is separate from the
 existing `minSteerSpeed = -1` override, which continues to hide the stock
 low-speed steering warning. Normal cruise steering behavior is unchanged.
 
-Holding the brake, regen braking, parking brake, and any gear other than Drive
-temporarily pause AOL. Brake release or return to Drive can resume it once the
-readiness checks pass. Cancel only cancels cruise and leaves AOL in its current
-state. Fault suspension requires SET/RESUME or a saved OFF-to-ON toggle; Cancel
-cannot rearm it. AOL-only steering
+Holding the brake or regen braking pauses AOL unless Steer when braking is
+enabled. The parking brake and any gear other than Drive always pause AOL.
+Braking still disengages longitudinal control. Brake release or return to Drive
+can resume AOL once readiness checks pass. Cancel only cancels cruise and
+leaves AOL in its current state; it cannot clear a fault. AOL-only steering
 cannot initiate automatic lane changes. Normal lane-change assistance remains
 available with cruise engaged, and engaging cruise with an already-held signal
 still requires a fresh signal activation before a maneuver can begin.
 Cancel and brake pauses during AOL-only steering do not play a disengagement
 chime. Normal cruise disengagement and fault alerts retain their sounds.
+
+An isolated temporary steering or traction-status interruption can recover after
+three continuous seconds of clean readiness, above the configured speed, in
+Drive, with brake/regen released and no driver steering override. Orange hands
+flash at 2 Hz during this countdown and the bounded firmware handshake. A
+single rising-edge recovery request can clear only a host-origin suspension;
+Panda preserves its own CAN/lease, gear-integrity, relay and protocol fault
+latches until explicit driver rearming. Recovery times out after one second if
+not acknowledged. A recurrence requires SET/RESUME or OFF-to-ON unless there
+have been 30 continuous seconds of acknowledged assistance since recovery.
+Any independent host readiness failure cancels eligibility. Startup and unknown
+firmware latches never become automatic-recovery candidates.
 
 AOL has separate host intent, Panda acknowledgment and actual steering states.
 It never grants longitudinal control. Driver-monitoring, calibration, fresh
@@ -180,7 +198,8 @@ two seconds of fresh, distinct Panda samples with zero diagnostic IRQ activity,
 unchanged diagnostic counters, and clean driving controllers CAN0/2 before
 accepting that historical bit. New activity, stale samples, transport/integrity
 faults, other fault types, and other hardware/configurations do not receive this
-exception. Loss of readiness after AOL has armed still requires driver rearming.
+exception. Loss of this health qualification after AOL has armed still requires
+driver rearming.
 
 Cumulative driving-bus error totals and stored error codes can also survive
 between drives. Beyond the legacy CAN0 error/loss pair, their exact history must
@@ -190,6 +209,9 @@ qualification window. A new counter or stored-code change, stale evidence, or
 reset invalidates this allowance; it cannot be rebaselined while driving or
 bypassed with SET. This establishes preexisting history, not the original cause
 of a retained error.
+
+The painted-lane centering selector now persists across drives and manager
+restarts. It defaults ON only before a choice has been saved.
 
 Painted-lane centering requires two sufficiently confident, plausible lane lines.
 Entry requires both line probabilities to remain at least **0.92** for **0.75 s**,

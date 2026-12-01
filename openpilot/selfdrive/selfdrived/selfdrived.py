@@ -15,6 +15,7 @@ from msgq.visionipc import VisionIpcClient
 from openpilot.common.params import Params
 from openpilot.selfdrive.controls.lib.longitudinal_mode import slc_e2e_fallback
 from openpilot.selfdrive.car.map_cruise import map_cruise_supported
+from openpilot.selfdrive.car.aol_settings import AOLSettings
 from openpilot.selfdrive.car.lateral_only import lateral_only_speed_available
 from openpilot.common.realtime import config_realtime_process, Priority, Ratekeeper, DT_CTRL
 from openpilot.common.swaglog import cloudlog
@@ -109,6 +110,7 @@ class SelfdriveD:
     self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
     self.manual_e2e = self.params.get_bool("ExperimentalMode")
     self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
+    self.aol_settings = AOLSettings.read(self.params)
     self.chestnut_loading = self.params.get_bool("ChestnutLoading")
     self.chestnut_active = self.params.get("ChestnutActive")
     openpilot_enabled = self.params.get_bool("OpenpilotEnabledToggle")
@@ -565,13 +567,18 @@ class SelfdriveD:
               CS.gearShifter == car.CarState.GearShifter.park)
     panda_healthy = self.lateral_panda_health.check(self.CP, pandas, panda_time, panda_fresh, parked=parked)
     dm = self.sm['driverMonitoringState']
-    paused = CS.brakePressed or CS.regenBraking or CS.parkingBrake or CS.gearShifter != car.CarState.GearShifter.drive
-    ready = (self.initialized and fresh and CS.canValid and not CS.canTimeout and
-             not CS.steerFaultTemporary and not CS.steerFaultPermanent and not CS.steeringDisengage and
-             self.sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.calibrated and
-             not dm.lockout and not dm.alwaysOnLockout and dm.alertLevel != AlertLevel.three and not dm.noResponseForceDecel and
-             panda_healthy and
-             math.isfinite(self.sm['modelV2'].action.desiredCurvature) and lateral_events_clear(self.events, paused=paused, parked=parked))
+    settings = self.aol_settings
+    paused = ((CS.brakePressed or CS.regenBraking) and not settings.steer_when_braking) or CS.parkingBrake or CS.gearShifter != car.CarState.GearShifter.drive
+    base_ready = (self.initialized and fresh and CS.canValid and not CS.canTimeout and
+                  not CS.steerFaultPermanent and not CS.steeringDisengage and
+                  self.sm['extrinsicsCalibration'].calStatus == log.ExtrinsicsCalibration.Status.calibrated and
+                  not dm.lockout and not dm.alwaysOnLockout and dm.alertLevel != AlertLevel.three and not dm.noResponseForceDecel and
+                  panda_healthy and
+                  math.isfinite(self.sm['modelV2'].action.desiredCurvature))
+    ready = (base_ready and not CS.steerFaultTemporary and not CS.espActive and not CS.espDisabled and
+             lateral_events_clear(self.events, paused=paused, parked=parked))
+    recoverable_fault = (base_ready and (CS.steerFaultTemporary or CS.espActive or CS.espDisabled) and
+                         lateral_events_clear(self.events, paused=paused, parked=parked, allow_recoverable=True))
     cancel = self.car_state_received and any(be.type == ButtonType.cancel for be in CS.buttonEvents)
     # SET->CANCEL may also generate a SET release. Cancel must not rearm an
     # existing AOL fault latch through that release edge.
@@ -579,7 +586,8 @@ class SelfdriveD:
     self.always_on_lateral.update(enabled=self.always_on_lateral_enabled, onroad=onroad, supported=supported,
                                  ready=ready, firmware_allowed=firmware_allowed, firmware_suspended=firmware_suspended,
                                  rearm=rearm, now=now, paused=paused,
-                                 speed_available=lateral_only_speed_available(self.CP, CS))
+                                 speed_available=lateral_only_speed_available(self.CP, CS, settings.min_speed_kph),
+                                 recoverable_fault=recoverable_fault, recovery_allowed=not (CS.brakePressed or CS.regenBraking or CS.steeringPressed))
     if not self.always_on_lateral.suspended:
       for key in self._retained_aol_fault_warnings:
         self.AM.alerts[key].end_frame = -1
@@ -651,6 +659,10 @@ class SelfdriveD:
     ss.alwaysOnLateralActive = self.always_on_lateral.active
     ss.alwaysOnLateralSuspended = self.always_on_lateral.suspended or self.always_on_lateral.paused
     ss.alwaysOnLateralFaulted = self.always_on_lateral.suspended
+    ss.alwaysOnLateralRearming = self.always_on_lateral.rearming
+    ss.alwaysOnLateralRearmRequest = self.always_on_lateral.rearm_request
+    ss.alwaysOnLateralSteerWhenBraking = self.aol_settings.steer_when_braking
+    ss.alwaysOnLateralMinSpeedKph = self.aol_settings.min_speed_kph
 
     ss.alertText1 = self.AM.current_alert.alert_text_1
     ss.alertText2 = self.AM.current_alert.alert_text_2
@@ -693,6 +705,7 @@ class SelfdriveD:
       self.disengage_on_accelerator = self.params.get_bool("DisengageOnAccelerator")
       self.manual_e2e = self.params.get_bool("ExperimentalMode")
       self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
+      self.aol_settings = AOLSettings.read(self.params)
       self.personality = self.params.get("LongitudinalPersonality", return_default=True)
       time.sleep(0.1)
 

@@ -19,6 +19,7 @@ class E2EButtonState:
   lateral_supported: bool = False
   lateral_available: bool = False
   lateral_suspended: bool = False
+  lateral_rearming: bool = False
   fresh: bool = False
 
   @property
@@ -38,7 +39,8 @@ def read_button_state(ui, now):
   ss, cc = sm['selfdriveState'], sm['carControl']
   lateral_supported = fresh and bool(getattr(ss, 'alwaysOnLateralSupported', False))
   cs, cp = sm['carState'], ui.CP
-  lateral_available = bool(lateral_supported and message_fresh('carState') and cp is not None and lateral_only_speed_available(cp, cs))
+  lateral_available = bool(lateral_supported and message_fresh('carState') and cp is not None and
+                           lateral_only_speed_available(cp, cs, getattr(ss, "alwaysOnLateralMinSpeedKph", 0.)))
   return E2EButtonState(
     requested=ui.experimental_mode,
     active=bool(fresh and ss.experimentalMode and cc.longActive),
@@ -48,6 +50,7 @@ def read_button_state(ui, now):
     lateral_supported=lateral_supported,
     lateral_available=lateral_available,
     lateral_suspended=bool(fresh and getattr(ss, 'alwaysOnLateralSuspended', False)),
+    lateral_rearming=bool(fresh and getattr(ss, 'alwaysOnLateralRearming', False)),
     fresh=fresh)
 
 
@@ -99,13 +102,18 @@ def draw_steering_hands(center, scale, color, outline=False):
         rl.draw_line_ex(b, d, 2.5 * scale, fading_edge)
 
 
-def button_colors(state, pressed=False):
+def button_colors(state, pressed=False, now=None):
   alpha = 180 if pressed else 255
   available = state.fresh and state.lateral_supported and state.lateral_available
   active = available and state.lateral_requested and state.lateral_active and not state.lateral_suspended
   background = rl.Color(0, 0, 0, 166)
   if not state.lateral_requested:
     hands = None
+  elif state.fresh and state.lateral_rearming:
+    # Two flashes per second while readiness is continuously clean and a rearm
+    # attempt is imminent. Never flash from stale selfdriveState messages.
+    stamp = time.monotonic() if now is None else now
+    hands = rl.Color(255, 152, 0, alpha if int(stamp * 4) % 2 == 0 else round(alpha * .2))
   elif state.fresh and state.lateral_suspended:
     hands = rl.Color(255, 152, 0, alpha)
   elif state.hands_outline:

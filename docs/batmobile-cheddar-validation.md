@@ -1,5 +1,44 @@
 # Batmobile validation
 
+## AOL transient recovery, preferences and upstream integration — 2026-12-01
+
+Merged upstream master through `4772a40c909d2d14b9d5f147f20d4936d093f60b`.
+The two conflicts retained Batmobile's stop-bar objects and manual mode/AOL
+preferences while adopting upstream's cached Chestnut parameter reads. The
+second-lead planner regression now expects upstream's `hasLead` behavior for
+either lead slot; braking and forecast assertions remain intact.
+
+The morning full-rate log shows a 0.200-second temporary steering fault while
+CAN validity, RX checks and heartbeat remained healthy. The host fault latch
+persisted after the temporary fault cleared and SET/RESUME later cleared it.
+No wheel-slip cause is inferred solely from that steering-fault bit.
+
+The replacement recovery path qualifies only an isolated temporary steering or
+traction-status interruption, waits three continuous clean seconds above the
+saved speed with pedals released and no driver steering override, and flashes
+orange hands before one bounded request. Panda retains independent CAN/lease,
+relay, invalid-gear and invalid-protocol latches. Failure to acknowledge within
+one second requires driver rearming. Another automatic recovery is permitted
+only after 30 continuous seconds of acknowledged assistance. No throttle or
+brake authorization is added.
+
+AOL has its own settings page with Always on Steering, Steer when braking
+(default OFF), and Steer above (default 10 km/h, +/- 5 in current display units).
+The physical 10 km/h floor remains enforced. LanePolicyEnabled is persistent
+across ignition and manager transitions, and its onroad gesture writes synchronously.
+
+Validation:
+- 643 host/UI/health/speed/planner/lane-change tests and 52 subtests passed.
+- 353 GM safety tests and 744 subtests passed (175 base-class skips).
+- 45 default/global/release safety tests and 5 subtests passed (8 skips).
+- Built native Params, messaging, regenerated longitudinal MPC, pandad and
+  signed H7 Panda firmware against the changed safety sources.
+- Headless UI behavior tests used `SCALE=1`; only the unavailable logging socket
+  handler was disabled in the test runner. No control or safety implementation
+  was mocked to make these environment adaptations.
+
+This is host/firmware regression validation, not closed-loop road validation.
+
 ## Upstream integration and eight feature commits — 2026-11-30
 
 Based on upstream `d95aef46aaaec92b32c0b319b4e39e9fa5bfed4e`, incorporating

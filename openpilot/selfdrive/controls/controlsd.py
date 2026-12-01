@@ -103,8 +103,8 @@ class Controls:
     now = time.monotonic()
     lateral_only = (ss.alwaysOnLateralSupported and ss.alwaysOnLateralRequested and ss.alwaysOnLateralActive and
                     not ss.alwaysOnLateralSuspended and self.sm.valid['selfdriveState'] and self.sm.valid['carState'] and
-                    not CS.brakePressed and not CS.regenBraking and not CS.parkingBrake and
-                    CS.gearShifter == car.CarState.GearShifter.drive and lateral_only_speed_available(self.CP, CS) and
+                    (ss.alwaysOnLateralSteerWhenBraking or not (CS.brakePressed or CS.regenBraking)) and not CS.parkingBrake and
+                    CS.gearShifter == car.CarState.GearShifter.drive and lateral_only_speed_available(self.CP, CS, ss.alwaysOnLateralMinSpeedKph) and
                     0 <= now - self.sm.logMonoTime['selfdriveState'] * 1e-9 <= .25 and
                     0 <= now - self.sm.recv_time['selfdriveState'] <= .25 and
                     0 <= now - self.sm.logMonoTime['carState'] * 1e-9 <= .15)

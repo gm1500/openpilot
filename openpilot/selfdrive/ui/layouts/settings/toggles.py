@@ -29,12 +29,6 @@ DESCRIPTIONS = {
   "AlwaysOnDM": tr_noop("Enable driver monitoring even when openpilot is not engaged."),
   "ExperimentalMode": tr_noop("Use E2E driving with cruise SET and mapped speed caps. " +
                               "Off retains automatic no-map and braking assists. Tap the top-right E2E button to switch modes."),
-  "AlwaysOnLateral": tr_noop("Enable AOL steering assistance on supported vehicles once the system is ready. " +
-                             "Holding the brake or selecting Reverse pauses AOL until driving is ready again. " +
-                             "Cancel only cancels cruise and leaves AOL unchanged. " +
-                             "After a fault clears, use SET, Resume, or switch AOL off and on to re-enable it. " +
-                             "With cruise disengaged, AOL follows the lane without initiating lane changes. " +
-                             "Hold the top-right E2E button to switch AOL on or off."),
   'RecordFront': tr_noop("Upload data from the cabin camera and help improve the driver monitoring algorithm."),
   "IsMetric": tr_noop("Display speed in km/h instead of mph."),
   "RecordAudio": tr_noop("Record and store microphone audio while driving. The audio will be included in the dashcam video in comma connect."),
@@ -64,12 +58,6 @@ class TogglesLayout(Widget):
         lambda: tr("E2E Driving"),
         DESCRIPTIONS["ExperimentalMode"],
         "experimental.png",
-        False,
-      ),
-      "AlwaysOnLateral": (
-        lambda: tr("AOL"),
-        DESCRIPTIONS["AlwaysOnLateral"],
-        "chffr_wheel.png",
         False,
       ),
       "IsLdwEnabled": (
@@ -128,7 +116,7 @@ class TogglesLayout(Widget):
       toggle = toggle_item(
         title,
         desc,
-        bool(self._params.get(param, return_default=True)) if param == "AlwaysOnLateral" else self._params.get_bool(param),
+        self._params.get_bool(param),
         callback=lambda state, p=param: self._toggle_callback(state, p),
         icon=icon,
       )
@@ -183,7 +171,7 @@ class TogglesLayout(Widget):
     # TODO: make a param control list item so we don't need to manage internal state as much here
     # refresh toggles from params to mirror external changes
     for param in self._toggle_defs:
-      value = bool(self._params.get(param, return_default=True)) if param == "AlwaysOnLateral" else self._params.get_bool(param)
+      value = self._params.get_bool(param)
       self._toggles[param].action_item.set_state(value)
 
     # these toggles need restart, block while engaged
@@ -197,8 +185,6 @@ class TogglesLayout(Widget):
   def _toggle_callback(self, state: bool, param: str):
     if param == "ExperimentalMode":
       ui_state.set_experimental_mode(state)
-    elif param == "AlwaysOnLateral":
-      ui_state.set_always_on_lateral(state)
     else:
       self._params.put_bool(param, state, block=True)
     if param == "IsMetric":

@@ -19,8 +19,8 @@ The first parked ELM-to-GM handoff may briefly retain a declining CAN2 receive
 error counter. Preserve the prior history for at most one second while it
 recovers, but do not qualify steering until the counter is zero and the normal
 two-second clean observation completes.
-SelfdriveD's armed-AOL fault latch requires explicit driver rearming after
-readiness is lost.
+Loss of this health qualification requires explicit driver rearming; the
+transient steering/traction recovery path never overrides it.
 """
 import math
 
