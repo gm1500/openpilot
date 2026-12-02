@@ -52,6 +52,13 @@ MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 IGNORED_SAFETY_MODES = (SafetyModel.silent, SafetyModel.noOutput)
 
+# Only these routine prompts are optional during AOL-only assistance. Keep
+# blindspot, lane departure, takeover, driver monitoring and fault alerts.
+AOL_ROUTINE_ALERTS = frozenset(f"{name}/{ET.WARNING}" for name in (
+  "steerSaturated", "belowSteerSpeed", "preLaneChangeLeft", "preLaneChangeRight", "laneChange", "resumeRequired",
+))
+AOL_PAUSE_ALERTS = frozenset(f"{name}/{ET.USER_DISABLE}" for name in ("buttonCancel", "pedalPressed", "parkBrake"))
+
 
 class SelfdriveD:
   def __init__(self, CP=None):
@@ -144,6 +151,8 @@ class SelfdriveD:
     self.state_machine = StateMachine()
     self.always_on_lateral = AlwaysOnLateralState()
     self._quiet_aol_disengagements: set[str] = set()
+    self._aol_pause_alerts: set[str] = set()
+    self._aol_only_alerts = False
     self._new_aol_fault_warnings: list[int] = []
     self._retained_aol_fault_warnings: set[str] = set()
     self.lateral_panda_health = LateralPandaHealth()
@@ -557,6 +566,7 @@ class SelfdriveD:
                 (REPLAY or 0 <= now - self.sm.recv_time[service] <= max_age))
     supported = self.sm.valid['pandaStates'] and lateral_safety_supported(self.CP, pandas)
     onroad = self.sm['deviceState'].started and any(ps.ignitionLine or ps.ignitionCan for ps in pandas)
+    self._aol_only_alerts = self.always_on_lateral_enabled and supported and onroad and not (cruise_was_enabled or self.enabled)
     active_pandas = [ps for ps in pandas if ps.safetyModel not in IGNORED_SAFETY_MODES]
     firmware_allowed = bool(active_pandas) and all(ps.lateralAllowed for ps in active_pandas)
     firmware_suspended = any(ps.lateralSuspended for ps in active_pandas)
@@ -603,12 +613,13 @@ class SelfdriveD:
       if not cruise_was_enabled and not self.enabled:
         # A deliberate AOL-only pause/cancel needs no cruise-disengage chime.
         # Keep other user-disable events and every simultaneous fault audible.
-        if cancel:
-          self._quiet_aol_disengagements.add(f"buttonCancel/{ET.USER_DISABLE}")
-        if CS.brakePressed or CS.regenBraking:
-          self._quiet_aol_disengagements.add(f"pedalPressed/{ET.USER_DISABLE}")
-        if CS.parkingBrake:
-          self._quiet_aol_disengagements.add(f"parkBrake/{ET.USER_DISABLE}")
+        if not settings.show_alerts:
+          if cancel:
+            self._quiet_aol_disengagements.add(f"buttonCancel/{ET.USER_DISABLE}")
+          if CS.brakePressed or CS.regenBraking:
+            self._quiet_aol_disengagements.add(f"pedalPressed/{ET.USER_DISABLE}")
+          if CS.parkingBrake:
+            self._quiet_aol_disengagements.add(f"parkBrake/{ET.USER_DISABLE}")
         # Warning-only faults need to survive the transition to suspended AOL,
         # including a one-frame fault that soundd's slower update could miss.
         self._new_aol_fault_warnings = [name for name in self.events.names if ET.WARNING in EVENTS.get(name, {}) and
@@ -636,7 +647,30 @@ class SelfdriveD:
     # existing normal-cruise or fault alert must retain its sound and duration.
     alerts = [alert for alert in alerts if alert.alert_type not in self._quiet_aol_disengagements or
               alert.audible_alert != log.SelfdriveState.AudibleAlert.disengage]
+    quiet_routine = AOL_ROUTINE_ALERTS if self._aol_only_alerts and not self.aol_settings.show_alerts else frozenset()
+    alerts = [alert for alert in alerts if alert.alert_type not in quiet_routine]
+    filtered_alerts = []
+    for alert in alerts:
+      if alert.alert_type in AOL_PAUSE_ALERTS:
+        if self._aol_only_alerts:
+          entry = self.AM.alerts.get(alert.alert_type)
+          if entry is not None and entry.active(self.sm.frame) and alert.alert_type not in self._aol_pause_alerts:
+            # The previous cruise disengagement is still sounding. Do not
+            # replace its origin or duration with a redundant AOL pause chime.
+            continue
+          self._aol_pause_alerts.add(alert.alert_type)
+        else:
+          self._aol_pause_alerts.discard(alert.alert_type)
+      filtered_alerts.append(alert)
+    alerts = filtered_alerts
+    # Apply a live OFF choice to cached alerts too. Only AOL-origin pause chimes
+    # are removed; a normal cruise disengagement keeps its original duration.
+    quiet_cached = quiet_routine | (self._aol_pause_alerts if not self.aol_settings.show_alerts else set())
+    for key in quiet_cached:
+      if entry := self.AM.alerts.get(key):
+        entry.end_frame = -1
     self.AM.add_many(self.sm.frame, alerts)
+    self._aol_pause_alerts = {key for key in self._aol_pause_alerts if self.AM.alerts[key].active(self.sm.frame)}
     # Keep only these AOL-origin fault warnings for their existing duration.
     # They are added once, never extended by a persistent fault while suspended.
     self.AM.process_alerts(self.sm.frame, clear_event_types, keep_alert_types=self._retained_aol_fault_warnings)

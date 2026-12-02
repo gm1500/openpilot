@@ -60,8 +60,10 @@ remains independent of the AOL status. The same button is included in both HUD
 layouts, and sleep/offroad transitions cancel pending touches.
 AOL-only steering does not initiate lane changes unless both Nudgeless Lane
 Changes and its Also in AOL Mode option are enabled on the AOL settings page.
-Driver Cancel and brake pauses during AOL-only steering are quiet. Normal
-cruise disengagement and fault warnings retain their sounds. The unavailable
+Show AOL Alerts defaults OFF on the AOL page: routine steering-limit, low-speed,
+lane-change status and resume prompts are hidden while cruise is off, and
+deliberate AOL pause chimes are quiet. Enabling it restores those prompts and
+chimes. Safety warnings and normal cruise alerts remain enabled. The unavailable
 hands have a dark-grey body and brighter contour; both forearms fade to clear.
 
 Three following-gap bars represent stock Cheddar Aggressive, Standard and Relaxed

@@ -59,6 +59,11 @@ class AOLLayout(Widget):
     self.speed = ListItem('Steer above', action_item=AOLSpeedButtons(self.params),
       description='Minimum speed for AOL assistance, adjusted in steps of 5. The vehicle steering minimum still applies ' +
                   '(10 km/h on Sierra/Silverado). Changing display units preserves the stored road speed.')
+    self.show_alerts = toggle_item('Show AOL Alerts',
+      'Show routine steering-limit, low-speed and lane-change prompts, and play AOL pause chimes while cruise is off. ' +
+      'Off by default. Steering faults, driver-monitoring, collision and blindspot warnings remain enabled.',
+      initial_state=self.params.get('AolShowAlerts', return_default=True),
+      callback=lambda value: self.params.put_bool('AolShowAlerts', value, block=True))
     self.nudgeless = toggle_item('Nudgeless Lane Changes',
       'Allow lane-change assistance with the turn signal without a steering nudge. ' +
       'When off, lane changes with cruise engaged require a steering nudge. ' +
@@ -70,7 +75,7 @@ class AOLLayout(Widget):
       'Requires Always on Steering and Nudgeless Lane Changes. When off, AOL does not initiate lane changes.',
       action_item=ToggleAction(initial_state=self.params.get('AolNudgelessLaneChange', return_default=True),
         callback=lambda value: self.params.put_bool('AolNudgelessLaneChange', value, block=True)))
-    self.items = [self.enable, self.braking, self.speed, self.nudgeless, self.aol_nudgeless]
+    self.items = [self.enable, self.braking, self.speed, self.show_alerts, self.nudgeless, self.aol_nudgeless]
     self.scroller = self._child(Scroller(self.items, spacing=0, line_separator=True))
     self._update_state()
 
@@ -80,6 +85,8 @@ class AOLLayout(Widget):
     self.braking.action_item.set_state(self.params.get_bool('AolSteerWhenBraking'))
     self.braking.action_item.set_enabled(enabled)
     self.speed.action_item.set_enabled(enabled)
+    self.show_alerts.action_item.set_state(bool(self.params.get('AolShowAlerts', return_default=True)))
+    self.show_alerts.action_item.set_enabled(enabled)
     nudgeless = bool(self.params.get('NudgelessLaneChange', return_default=True))
     self.nudgeless.action_item.set_state(nudgeless)
     self.aol_nudgeless.action_item.set_state(bool(self.params.get('AolNudgelessLaneChange', return_default=True)))

@@ -180,8 +180,12 @@ Nudgeless Lane Changes. Normal lane-change assistance remains available with
 cruise engaged. Lane-change initiation and completion follow the upstream state
 machine, with the configured nudge requirement; the painted-lane centering
 policy still releases while the lane-change state is active.
-Cancel and brake pauses during AOL-only steering do not play a disengagement
-chime. Normal cruise disengagement and fault alerts retain their sounds.
+Show AOL Alerts defaults OFF. While cruise is off, routine steering-limit,
+low-speed, lane-change status and resume prompts are hidden, and deliberate
+Cancel/brake/parking-brake pauses stay quiet. Turning this setting ON restores
+those AOL prompts and pause chimes. Steering faults, driver-monitoring,
+collision, blindspot and other safety warnings remain enabled. Cruise-engaged
+alerts and normal cruise-disengagement sounds retain their usual behavior.
 
 An isolated temporary steering or traction-status interruption can recover after
 three continuous seconds of clean readiness, above the configured speed, in
@@ -201,7 +205,7 @@ firmware latches never become automatic-recovery candidates.
 AOL has separate host intent, Panda acknowledgment and actual steering states.
 It never grants longitudinal control. Driver-monitoring, calibration, fresh
 model/CAN messages, gear, driver torque, torque/rate limits, heartbeat and fault
-checks remain required. Driver alerts continue while AOL steers without cruise.
+checks remain required. Safety alerts continue while AOL steers without cruise.
 
 One historical startup diagnostic is qualified separately: on the verified
 single-tres camera-long Silverado configuration, a lone `interruptRateCan2`

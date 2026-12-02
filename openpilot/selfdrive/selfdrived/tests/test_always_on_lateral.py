@@ -212,6 +212,7 @@ def ready_selfdrived(monkeypatch):
   sd.state_machine = StateMachine()
   sd.always_on_lateral = AlwaysOnLateralState()
   sd._retained_aol_fault_warnings = set()
+  sd._aol_pause_alerts = set()
   sd.lateral_panda_health = LateralPandaHealth()
   sd.always_on_lateral_enabled = True
   from openpilot.selfdrive.car.aol_settings import AOLSettings
@@ -705,16 +706,22 @@ def test_explicit_aol_release_clears_only_its_retained_fault_warning(monkeypatch
   assert sd.AM.current_alert.alert_type != key
 
 
+@pytest.mark.parametrize('show_alerts', [False, True])
 @pytest.mark.parametrize('event', [EventName.steerSaturated, EventName.laneChangeBlocked])
-def test_aol_cancel_keeps_normal_nonblocking_warning_events(monkeypatch, event):
+def test_aol_cancel_respects_routine_alert_preference_and_keeps_blindspot_warning(monkeypatch, event, show_alerts):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
   sd, CS = alert_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(show_alerts=show_alerts)
   alert_step(sd, CS)
   cancel = driver_stop(CS, 'cancel')
   for _ in range(6):
     alert = alert_step(sd, CS, cancel, event)
     assert sd.always_on_lateral.active
-    assert alert.alert_type == f'{EVENT_NAME[event]}/{ET.WARNING}'
-    assert alert.audible_alert == EVENTS[event][ET.WARNING].audible_alert
+    if show_alerts or event == EventName.laneChangeBlocked:
+      assert alert.alert_type == f'{EVENT_NAME[event]}/{ET.WARNING}'
+      assert alert.audible_alert == EVENTS[event][ET.WARNING].audible_alert
+    else:
+      assert alert.alert_type == '' and alert.audible_alert == log.SelfdriveState.AudibleAlert.none
     assert not sd._retained_aol_fault_warnings
 
 
@@ -899,3 +906,119 @@ def test_selfdrived_recovery_distinguishes_steering_override_from_hard_gates(mon
     CS.gearShifter = 'drive'
     update(14.155483, acknowledged=True)
     assert sd.always_on_lateral.suspended and not sd.always_on_lateral.active
+
+
+@pytest.mark.parametrize('event', [EventName.steerSaturated, EventName.belowSteerSpeed, EventName.preLaneChangeLeft,
+                                  EventName.preLaneChangeRight, EventName.laneChange, EventName.resumeRequired])
+@pytest.mark.parametrize('show_alerts', [False, True])
+def test_aol_routine_alerts_follow_live_preference(monkeypatch, event, show_alerts):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = alert_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(show_alerts=show_alerts)
+  alert = alert_step(sd, CS, event)
+  assert sd.always_on_lateral.active
+  if show_alerts:
+    assert alert.alert_type == f'{EVENT_NAME[event]}/{ET.WARNING}'
+  else:
+    assert alert.alert_type == ''
+    assert alert.alert_text_1 == alert.alert_text_2 == ''
+    assert alert.audible_alert == log.SelfdriveState.AudibleAlert.none
+
+
+@pytest.mark.parametrize('event_persists', [False, True])
+def test_hiding_aol_alerts_immediately_clears_cached_steering_limit(monkeypatch, event_persists):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = alert_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(show_alerts=True)
+  first = alert_step(sd, CS, EventName.steerSaturated)
+  assert first.alert_type == f'steerSaturated/{ET.WARNING}'
+  assert first.audible_alert == log.SelfdriveState.AudibleAlert.promptRepeat
+  sd.aol_settings = AOLSettings(show_alerts=False)
+  alert = alert_step(sd, CS, *((EventName.steerSaturated,) if event_persists else ()))
+  assert alert.alert_type == '' and alert.audible_alert == log.SelfdriveState.AudibleAlert.none
+  assert not sd.AM.alerts[first.alert_type].active(sd.sm.frame)
+  # Restoring the setting shows a current warning and leaves shared EVENTS intact.
+  sd.aol_settings = AOLSettings(show_alerts=True)
+  alert = alert_step(sd, CS, EventName.steerSaturated)
+  assert alert.alert_type == first.alert_type and alert.audible_alert == first.audible_alert
+
+
+@pytest.mark.parametrize('show_alerts', [False, True])
+def test_aol_alert_preference_does_not_silence_cruise_warning(monkeypatch, show_alerts):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = alert_selfdrived(monkeypatch, cruise=True)
+  sd.aol_settings = AOLSettings(show_alerts=show_alerts)
+  alert = alert_step(sd, CS, EventName.steerSaturated)
+  assert sd.enabled
+  assert alert.alert_type == f'steerSaturated/{ET.WARNING}'
+  assert alert.audible_alert == log.SelfdriveState.AudibleAlert.promptRepeat
+
+
+@pytest.mark.parametrize('event', [EventName.laneChangeBlocked, EventName.ldw, EventName.manualRestart,
+                                  EventName.driverDistracted1, EventName.driverDistracted2, EventName.driverDistracted3,
+                                  EventName.driverUnresponsive1, EventName.driverUnresponsive2, EventName.driverUnresponsive3,
+                                  EventName.fcw, EventName.aeb, EventName.stockAeb])
+def test_aol_quiet_mode_keeps_safety_alerts(monkeypatch, event):
+  sd, CS = alert_selfdrived(monkeypatch)
+  alert_step(sd, CS)
+  alert = alert_step(sd, CS, event)
+  assert alert.alert_type.startswith(f'{EVENT_NAME[event]}/')
+  expected = EVENTS[event][alert.event_type]
+  assert alert.alert_text_1 == expected.alert_text_1
+  assert alert.audible_alert == expected.audible_alert
+
+
+@pytest.mark.parametrize('action', ['brake', 'regen', 'parking'])
+def test_show_aol_alerts_restores_pause_chime_and_live_off_clears_it(monkeypatch, action):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = alert_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(show_alerts=True)
+  alert_step(sd, CS)
+  event = driver_stop(CS, action)
+  alert = alert_step(sd, CS, event)
+  key = f'{EVENT_NAME[event]}/{ET.USER_DISABLE}'
+  assert alert.alert_type == key and alert.audible_alert == log.SelfdriveState.AudibleAlert.disengage
+  assert key in sd._aol_pause_alerts
+  sd.aol_settings = AOLSettings(show_alerts=False)
+  assert alert_step(sd, CS, event).audible_alert == log.SelfdriveState.AudibleAlert.none
+  assert not sd.AM.alerts[key].active(sd.sm.frame)
+
+
+def test_live_aol_quiet_choice_preserves_cruise_disengagement_chime(monkeypatch):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = alert_selfdrived(monkeypatch, cruise=True)
+  sd.aol_settings = AOLSettings(show_alerts=True)
+  alert_step(sd, CS)
+  event = driver_stop(CS, 'brake')
+  assert alert_step(sd, CS, event).audible_alert == log.SelfdriveState.AudibleAlert.disengage
+  key = f'pedalPressed/{ET.USER_DISABLE}'
+  end_frame = sd.AM.alerts[key].end_frame
+  assert key not in sd._aol_pause_alerts
+  sd.aol_settings = AOLSettings(show_alerts=False)
+  assert alert_step(sd, CS, event).audible_alert == log.SelfdriveState.AudibleAlert.disengage
+  assert sd.AM.alerts[key].end_frame == end_frame
+
+
+@pytest.mark.parametrize('action', ['brake', 'regen', 'parking'])
+def test_aol_pause_does_not_relabel_overlapping_cruise_chime(monkeypatch, action):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = alert_selfdrived(monkeypatch, cruise=True)
+  sd.aol_settings = AOLSettings(show_alerts=True)
+  alert_step(sd, CS)
+  event = driver_stop(CS, action)
+  assert alert_step(sd, CS, event).audible_alert == log.SelfdriveState.AudibleAlert.disengage
+  key = f'{EVENT_NAME[event]}/{ET.USER_DISABLE}'
+  entry = sd.AM.alerts[key]
+  original_duration = (entry.start_frame, entry.end_frame)
+  assert key not in sd._aol_pause_alerts
+
+  CS.brakePressed = CS.regenBraking = CS.parkingBrake = False
+  alert_step(sd, CS)
+  assert sd.always_on_lateral.active and not sd.enabled
+  event = driver_stop(CS, action)
+  assert alert_step(sd, CS, event).audible_alert == log.SelfdriveState.AudibleAlert.disengage
+  assert (entry.start_frame, entry.end_frame) == original_duration
+  assert key not in sd._aol_pause_alerts
+  sd.aol_settings = AOLSettings(show_alerts=False)
+  assert alert_step(sd, CS, event).audible_alert == log.SelfdriveState.AudibleAlert.disengage
+  assert (entry.start_frame, entry.end_frame) == original_duration

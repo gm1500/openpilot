@@ -17,7 +17,7 @@ def test_aol_page_preferences_units_and_lane_persistence(monkeypatch, tmp_path):
   monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
   layout = ui.AOLLayout()
   assert [item.title for item in layout.items] == ['Always on Steering', 'Steer when braking', 'Steer above',
-                                                  'Nudgeless Lane Changes', 'Also in AOL Mode']
+                                                  'Show AOL Alerts', 'Nudgeless Lane Changes', 'Also in AOL Mode']
   assert not AOLSettings.read(params).steer_when_braking
   layout.braking.action_item.toggle._callback(True)
   assert AOLSettings.read(Params(str(tmp_path/'params'))).steer_when_braking
@@ -40,6 +40,32 @@ def test_aol_page_preferences_units_and_lane_persistence(monkeypatch, tmp_path):
   layout.enable.action_item.toggle._callback(False)
   layout._update_state()
   assert not layout.braking.action_item.enabled and not speed.enabled
+
+
+def test_aol_alert_preference_defaults_and_persists(monkeypatch, tmp_path):
+  params = Params(str(tmp_path/'params'))
+  monkeypatch.setattr(ui, 'Params', lambda: params)
+  monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
+  monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
+  layout = ui.AOLLayout()
+  assert not layout.show_alerts.action_item.get_state()
+  assert not AOLSettings.read(params).show_alerts
+  assert layout.show_alerts.action_item.enabled
+  layout.show_alerts.action_item.toggle._callback(True)
+  for flag in (ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION, ParamKeyFlag.CLEAR_ON_MANAGER_START):
+    params.clear_all(flag)
+    assert AOLSettings.read(Params(str(tmp_path/'params'))).show_alerts
+  params.put_bool('AlwaysOnLateral', False, block=True)
+  layout._update_state()
+  assert not layout.show_alerts.action_item.enabled
+  assert layout.show_alerts.action_item.get_state()
+  params.put_bool('AlwaysOnLateral', True, block=True)
+  layout._update_state()
+  assert layout.show_alerts.action_item.enabled
+  layout.show_alerts.action_item.toggle._callback(False)
+  layout._update_state()
+  assert not layout.show_alerts.action_item.get_state()
+  assert not AOLSettings.read(params).show_alerts
 
 
 def test_nudgeless_settings_defaults_dependencies_and_persistence(monkeypatch, tmp_path):
