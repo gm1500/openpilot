@@ -763,12 +763,12 @@ def test_independent_fault_cancels_transient_recovery(gate):
   assert state.suspended and not state.rearming and not state.rearm_request
 
 
-@pytest.mark.parametrize('gate', ['paused', 'speed_available', 'recovery_allowed'])
+@pytest.mark.parametrize('gate', ['paused', 'speed_available', 'recovery_allowed', 'steering_pressed'])
 def test_pause_speed_and_pedals_restart_recovery_countdown(gate):
   state = recovering_state()
   for i in range(200):
     step(state, now=11+i*.01, firmware_suspended=True, firmware_allowed=False)
-  step(state, now=13., firmware_suspended=True, firmware_allowed=False, **{gate: gate == 'paused'})
+  step(state, now=13., firmware_suspended=True, firmware_allowed=False, **{gate: gate in ('paused', 'steering_pressed')})
   assert not state.rearming and not state.rearm_request
   clean_countdown(state, start=14.)
   assert state.rearm_request
@@ -820,3 +820,82 @@ def test_saved_speed_threshold_pauses_without_fault(monkeypatch):
   CS.vEgo = 81 * CV.KPH_TO_MS
   sd.update_always_on_lateral(CS)
   assert sd.always_on_lateral.active
+
+
+def test_steering_override_during_recovery_waits_for_panda_ack():
+  state = clean_countdown(recovering_state())
+  assert state.rearm_request and state.requested and not state.active
+  # F1: driver torque was observed 100.115 ms after the request, and Panda's
+  # acknowledgement arrived 155.483 ms after it. This used to relatch the host.
+  step(state, now=14.100115, steering_pressed=True, firmware_suspended=True, firmware_allowed=False)
+  assert state.rearm_request and state.rearming and state.requested and not state.suspended
+  step(state, now=14.155483, steering_pressed=True)
+  assert state.active and not state.suspended and not state.rearm_request and not state.rearming
+  step(state, now=14.2, steering_pressed=True)
+  assert state.active and not state.rearm_request
+  # The successful attempt is still consumed: a new fault cannot immediately
+  # start another automatic recovery, even with the driver's hands quiet.
+  step(state, now=14.21, ready=False, recoverable_fault=True, firmware_allowed=False)
+  clean_countdown(state, start=15.)
+  assert state.suspended and not state.rearming and not state.rearm_request
+
+
+@pytest.mark.parametrize('gate', ['ready', 'supported', 'paused', 'speed_available', 'recovery_allowed'])
+def test_hard_gate_during_recovery_cannot_be_overridden_by_late_ack(gate):
+  state = clean_countdown(recovering_state())
+  step(state, now=14.1, steering_pressed=True, firmware_suspended=True, firmware_allowed=False,
+       **{gate: gate == 'paused'})
+  assert state.suspended and not state.requested and not state.rearm_request
+  step(state, now=14.15, steering_pressed=True)
+  assert state.suspended and not state.active
+  clean_countdown(state, start=15.)
+  assert state.suspended and not state.rearming and not state.rearm_request
+
+
+def test_steering_override_cannot_extend_recovery_ack_timeout():
+  state = clean_countdown(recovering_state())
+  for i in range(1, 102):
+    step(state, now=14.+i*.01, steering_pressed=True, firmware_suspended=True, firmware_allowed=False)
+  assert state.suspended and not state.requested and not state.rearming and not state.rearm_request
+  clean_countdown(state, start=16.)
+  assert state.suspended and not state.rearm_request
+
+
+@pytest.mark.parametrize('interruption', ['steering', 'brake', 'regen', 'park', 'reverse', 'temporary_fault', 'steering_disengage'])
+def test_selfdrived_recovery_distinguishes_steering_override_from_hard_gates(monkeypatch, interruption):
+  from openpilot.selfdrive.car.aol_settings import AOLSettings
+  sd, CS = ready_selfdrived(monkeypatch)
+  sd.aol_settings = AOLSettings(steer_when_braking=True)
+  sd.always_on_lateral = clean_countdown(recovering_state())
+  CS.steeringPressed = True
+  if interruption == 'brake':
+    CS.brakePressed = True
+  elif interruption == 'regen':
+    CS.regenBraking = True
+  elif interruption in ('park', 'reverse'):
+    CS.gearShifter = interruption
+  elif interruption == 'temporary_fault':
+    CS.steerFaultTemporary = True
+  elif interruption == 'steering_disengage':
+    CS.steeringDisengage = True
+
+  def update(now, acknowledged=False):
+    monkeypatch.setattr('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic', lambda: now)
+    sd.car_state_mono_time = now
+    sd.sm.logMonoTime = {service: int(now*1e9) for service in sd.sm}
+    sd.sm.recv_time = dict.fromkeys(sd.sm, now)
+    sd.sm['pandaStates'][0].lateralAllowed = acknowledged
+    sd.sm['pandaStates'][0].lateralSuspended = not acknowledged
+    sd.update_always_on_lateral(CS)
+
+  update(14.100115)
+  if interruption == 'steering':
+    assert sd.always_on_lateral.rearm_request and not sd.always_on_lateral.suspended
+    update(14.155483, acknowledged=True)
+    assert sd.always_on_lateral.active and not sd.always_on_lateral.rearm_request
+  else:
+    assert sd.always_on_lateral.suspended and not sd.always_on_lateral.rearm_request
+    CS.brakePressed = CS.regenBraking = CS.steerFaultTemporary = CS.steeringDisengage = False
+    CS.gearShifter = 'drive'
+    update(14.155483, acknowledged=True)
+    assert sd.always_on_lateral.suspended and not sd.always_on_lateral.active

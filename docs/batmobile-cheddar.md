@@ -190,7 +190,10 @@ flash at 2 Hz during this countdown and the bounded firmware handshake. A
 single rising-edge recovery request can clear only a host-origin suspension;
 Panda preserves its own CAN/lease, gear-integrity, relay and protocol fault
 latches until explicit driver rearming. Recovery times out after one second if
-not acknowledged. A recurrence requires SET/RESUME or OFF-to-ON unless there
+not acknowledged. Driver steering override after the request is sent is handled
+as ordinary active steering override while Panda acknowledges; it does not
+relatch a fault. Brake/regen, gear, speed and readiness checks still cancel the
+handshake. A recurrence requires SET/RESUME or OFF-to-ON unless there
 have been 30 continuous seconds of acknowledged assistance since recovery.
 Any independent host readiness failure cancels eligibility. Startup and unknown
 firmware latches never become automatic-recovery candidates.

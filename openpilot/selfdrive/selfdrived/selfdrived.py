@@ -587,7 +587,8 @@ class SelfdriveD:
                                  ready=ready, firmware_allowed=firmware_allowed, firmware_suspended=firmware_suspended,
                                  rearm=rearm, now=now, paused=paused,
                                  speed_available=lateral_only_speed_available(self.CP, CS, settings.min_speed_kph),
-                                 recoverable_fault=recoverable_fault, recovery_allowed=not (CS.brakePressed or CS.regenBraking or CS.steeringPressed))
+                                 recoverable_fault=recoverable_fault, recovery_allowed=not (CS.brakePressed or CS.regenBraking),
+                                 steering_pressed=CS.steeringPressed)
     if not self.always_on_lateral.suspended:
       for key in self._retained_aol_fault_warnings:
         self.AM.alerts[key].end_frame = -1

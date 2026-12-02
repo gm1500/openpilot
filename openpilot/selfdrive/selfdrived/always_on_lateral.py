@@ -84,7 +84,8 @@ class AlwaysOnLateralState:
 
   def update(self, *, enabled: bool, onroad: bool, supported: bool, ready: bool,
              firmware_allowed: bool, firmware_suspended: bool, rearm: bool, now: float,
-             paused: bool = False, speed_available: bool = True, recoverable_fault: bool = False, recovery_allowed: bool = True):
+             paused: bool = False, speed_available: bool = True, recoverable_fault: bool = False,
+             recovery_allowed: bool = True, steering_pressed: bool = False):
     previous_active = self.active
     self.supported = supported
     self.paused = enabled and onroad and paused
@@ -120,7 +121,8 @@ class AlwaysOnLateralState:
       # Any independent host fault cancels recovery, even during the countdown.
       if not supported or (not ready and not recoverable_fault):
         self._recoverable = False
-      if self._recoverable and self.suspended and ready and supported and not self.paused and speed_available and recovery_allowed and math.isfinite(now):
+      if (self._recoverable and self.suspended and ready and supported and not self.paused and speed_available and
+          recovery_allowed and not steering_pressed and math.isfinite(now)):
         if self._recovery_since is None:
           self._recovery_since = now
         self.rearming = True
@@ -132,6 +134,9 @@ class AlwaysOnLateralState:
       else:
         self._recovery_since = None
       if self._auto_until:
+        # Driver torque must be quiet before requesting recovery. Once the
+        # request is in flight, ordinary steering override must not relatch a
+        # fault while Panda acknowledges it. All hard recovery gates still apply.
         if not ready or not supported or self.paused or not speed_available or not recovery_allowed or not math.isfinite(now):
           self.suspended = True
           self._auto_until = 0.
