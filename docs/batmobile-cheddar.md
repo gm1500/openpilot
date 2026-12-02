@@ -154,6 +154,13 @@ Steer above (default 10 km/h). The speed control uses +/- 5 in the selected
 display units and stores the physical speed in km/h; changing units alone never
 changes the threshold. The old Toggles-page AOL entry has moved here.
 
+Nudgeless Lane Changes defaults ON and applies to ordinary cruise-linked lane
+changes independently of Always on Steering. Switching it OFF restores the
+steering nudge requirement. Its subordinate Also in AOL Mode option defaults
+OFF; enabling it permits nudgeless lane changes while AOL steers with cruise
+off. That option is available only with both Always on Steering and Nudgeless
+Lane Changes enabled, and retains its saved choice when either parent is off.
+
 The Sierra/Silverado AOL steering floor is the greater of 10 km/h and the saved
 threshold. Below it, AOL withdraws its
 request and the hands show grey with a bright outline unless paused or suspended,
@@ -168,9 +175,11 @@ enabled. The parking brake and any gear other than Drive always pause AOL.
 Braking still disengages longitudinal control. Brake release or return to Drive
 can resume AOL once readiness checks pass. Cancel only cancels cruise and
 leaves AOL in its current state; it cannot clear a fault. AOL-only steering
-cannot initiate automatic lane changes. Normal lane-change assistance remains
-available with cruise engaged, and engaging cruise with an already-held signal
-still requires a fresh signal activation before a maneuver can begin.
+cannot initiate lane changes unless Also in AOL Mode is enabled together with
+Nudgeless Lane Changes. Normal lane-change assistance remains available with
+cruise engaged. Lane-change initiation and completion follow the upstream state
+machine, with the configured nudge requirement; the painted-lane centering
+policy still releases while the lane-change state is active.
 Cancel and brake pauses during AOL-only steering do not play a disengagement
 chime. Normal cruise disengagement and fault alerts retain their sounds.
 

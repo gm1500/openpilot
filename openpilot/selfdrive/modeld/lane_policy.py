@@ -345,9 +345,12 @@ class LanePolicy:
 
   def update(self, model_output: dict[str, np.ndarray], e2e_curvature: float, v_ego: float,
              blinkers_active: bool = False, lane_policy_enabled: bool = False,
-             lateral_active: bool = False, steering_pressed: bool = False, frame_time: float | None = None) -> float:
+             lateral_active: bool = False, steering_pressed: bool = False, frame_time: float | None = None,
+             lane_change_active: bool = False) -> float:
     if not lane_policy_enabled:
       return self._fallback(e2e_curvature, "stock-e2e (lane toggle off)")
+    if lane_change_active:
+      return self._fallback(e2e_curvature, "stock-e2e fallback: lane-change state")
     if blinkers_active:
       return self._fallback(e2e_curvature, "stock-e2e fallback: blinker")
     try:

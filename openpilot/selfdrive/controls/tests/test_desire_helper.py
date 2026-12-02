@@ -1,4 +1,5 @@
 import unittest
+from itertools import product
 from types import SimpleNamespace
 
 from openpilot.cereal import log
@@ -11,241 +12,157 @@ from openpilot.selfdrive.controls.lib.desire_helper import (
 class TestDesireHelper(unittest.TestCase):
   def setUp(self):
     self.helper = DesireHelper()
-    self.carstate = SimpleNamespace(vEgo=25., leftBlinker=False, rightBlinker=False, leftBlindspot=False, rightBlindspot=False)
+    self.carstate = SimpleNamespace(vEgo=25., leftBlinker=False, rightBlinker=False,
+                                    leftBlindspot=False, rightBlindspot=False, steeringPressed=False, steeringTorque=0.)
 
-  def step(self, signal="off", active=True, prob=1., speed=25., blindspot=False, frames=1, cruise_enabled=True):
+  def step(self, signal="off", active=True, prob=1., speed=25., blindspot=False, torque=0., frames=1,
+           cruise_enabled=True, nudgeless=True, aol_nudgeless=False):
     self.carstate.leftBlinker = signal in ("left", "hazards")
     self.carstate.rightBlinker = signal in ("right", "hazards")
     self.carstate.leftBlindspot = self.carstate.rightBlindspot = blindspot
+    self.carstate.steeringPressed = torque != 0.
+    self.carstate.steeringTorque = torque
     self.carstate.vEgo = speed
     for _ in range(frames):
-      self.helper.update(self.carstate, active, prob, lane_change_enabled=cruise_enabled)
+      self.helper.update(self.carstate, active, prob, cruise_enabled=cruise_enabled,
+                         nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
     return self.helper.lane_change_state
 
   def assert_off(self):
     self.assertEqual(self.helper.lane_change_state, LaneChangeState.off)
     self.assertEqual(self.helper.lane_change_direction, LaneChangeDirection.none)
     self.assertEqual(self.helper.desire, log.Desire.none)
+    self.assertEqual(self.helper.lane_change_timer, 0.)
 
-  def start(self, signal="right"):
-    self.step()
-    self.assertEqual(self.step(signal), LaneChangeState.preLaneChange)
+  def start(self, signal="right", **kwargs):
+    self.assertEqual(self.step(signal, **kwargs), LaneChangeState.preLaneChange)
     self.assertEqual(self.helper.desire, log.Desire.none)
-    self.assertEqual(self.step(signal), LaneChangeState.laneChangeStarting)
+    self.assertEqual(self.step(signal, **kwargs), LaneChangeState.laneChangeStarting)
     self.assertEqual(self.helper.desire, log.Desire.laneChangeLeft if signal == "left" else log.Desire.laneChangeRight)
 
-  def complete(self, signal="right"):
-    self.step(signal, prob=0., frames=int(LANE_CHANGE_START_TIME / DT_MDL) + 2)
-    self.assert_off()
-
-  def test_fresh_signal_starts_in_either_direction(self):
+  def test_nudgeless_in_either_direction(self):
     for signal in ("left", "right"):
       with self.subTest(signal=signal):
         self.setUp()
         self.start(signal)
 
-  def test_held_signal_cannot_repeat_after_completion(self):
-    for signal in ("left", "right"):
+  def test_switch_off_requires_matching_steering_nudge(self):
+    for signal, torque in (("left", 1.), ("right", -1.)):
       with self.subTest(signal=signal):
         self.setUp()
-        self.start(signal)
-        self.complete(signal)
-        for _ in range(400):
-          self.step(signal, prob=0.)
+        self.step(signal, nudgeless=False, frames=40)
+        self.assertEqual(self.helper.lane_change_state, LaneChangeState.preLaneChange)
+        self.assertEqual(self.helper.desire, log.Desire.none)
+        self.step(signal, nudgeless=False, torque=-torque, frames=20)
+        self.assertEqual(self.helper.lane_change_state, LaneChangeState.preLaneChange)
+        self.assertEqual(self.step(signal, nudgeless=False, torque=torque), LaneChangeState.laneChangeStarting)
+
+  def test_aol_requires_both_settings_and_active_steering(self):
+    for active, nudgeless, aol_nudgeless in product((False, True), repeat=3):
+      with self.subTest(active=active, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless):
+        self.setUp()
+        self.step("right", active=active, cruise_enabled=False, nudgeless=nudgeless,
+                  aol_nudgeless=aol_nudgeless, torque=-1., frames=20)
+        if active and nudgeless and aol_nudgeless:
+          self.assertEqual(self.helper.lane_change_state, LaneChangeState.laneChangeStarting)
+        else:
           self.assert_off()
 
-  def test_new_signal_after_completion_allows_next_lane_change(self):
-    for signal in ("left", "right"):
-      with self.subTest(signal=signal):
-        self.setUp()
-        self.start(signal)
-        self.complete(signal)
-        self.start(signal)
+  def test_cruise_nudgeless_does_not_require_aol_setting(self):
+    self.start(aol_nudgeless=False)
 
-  def test_engagement_with_existing_signal_does_not_request_lane_change(self):
-    for signal in ("left", "right"):
-      with self.subTest(signal=signal):
-        self.setUp()
-        self.step(signal, active=False, frames=10)
-        for _ in range(50):
-          self.step(signal)
-          self.assert_off()
-        self.start(signal)
-
-  def test_signal_and_engagement_in_same_frame_are_not_a_request(self):
-    self.step(active=False)
-    self.step("right", frames=50)
+  def test_upstream_engagement_with_held_signal_can_prepare(self):
+    self.step("right", active=False, frames=10)
     self.assert_off()
     self.start()
 
-  def test_startup_with_existing_signal_is_not_a_request(self):
-    self.step("right", frames=50)
-    self.assert_off()
+  def test_upstream_held_signal_rearms_after_completion(self):
     self.start()
-
-  def test_aol_signal_edges_never_start_lane_changes(self):
-    for signal in ("left", "right", "hazards"):
-      with self.subTest(signal=signal):
-        self.setUp()
-        self.step(cruise_enabled=False)
-        self.step(signal, cruise_enabled=False, frames=100)
-        self.assert_off()
-        self.step(cruise_enabled=False)
-        self.step(signal, cruise_enabled=False, frames=100)
-        self.assert_off()
-
-  def test_aol_to_cruise_with_held_signal_requires_new_signal(self):
-    for signal in ("left", "right"):
-      with self.subTest(signal=signal):
-        self.setUp()
-        self.step(cruise_enabled=False)
-        self.step(signal, cruise_enabled=False, frames=20)
-        self.step(signal, frames=100)
-        self.assert_off()
-        self.start(signal)
-
-  def test_signal_on_same_frame_as_aol_to_cruise_is_not_a_request(self):
-    self.step(cruise_enabled=False)
-    self.step("right", frames=50)
-    self.assert_off()
-    self.start()
-
-  def test_cruise_to_aol_cancels_pending_or_active_maneuver(self):
-    for waiting in (True, False):
-      with self.subTest(waiting=waiting):
-        self.setUp()
-        self.step()
-        self.step("right", blindspot=waiting, frames=2)
-        self.assertNotEqual(self.helper.lane_change_state, LaneChangeState.off)
-        self.step("right", cruise_enabled=False)
-        self.assert_off()
-        self.assertEqual(self.helper.lane_change_timer, 0.)
-        self.step("right", frames=50)
-        self.assert_off()
-        self.start()
-
-  def test_inference_failure_cannot_keep_request_across_aol_to_cruise(self):
-    self.start()
-    desire = self.helper.prepare_model_desire(self.carstate, True, lane_change_enabled=False)
-    self.assertEqual(desire, log.Desire.none)
-    self.assert_off()
-    # No post-inference update occurred. The next frame is cruise-engaged with
-    # the same signal; neither the model input nor helper may reuse that pulse.
-    desire = self.helper.prepare_model_desire(self.carstate, True, lane_change_enabled=True)
-    self.assertEqual(desire, log.Desire.none)
-    self.step("right", frames=50)
-    self.assert_off()
-    self.start()
-
-  def test_disengagement_cancels_and_does_not_rearm_held_signal(self):
-    for waiting in (True, False):
-      with self.subTest(waiting=waiting):
-        self.setUp()
-        self.step()
-        self.step("right", blindspot=waiting, frames=2)
-        self.assertNotEqual(self.helper.lane_change_state, LaneChangeState.off)
-        self.step("right", active=False)
-        self.assert_off()
-        self.assertEqual(self.helper.lane_change_timer, 0.)
-        self.step("right", frames=50)
-        self.assert_off()
-        self.start()
-
-  def test_signal_cycle_while_disengaged_is_not_queued(self):
-    self.step(active=False)
-    self.step("right", active=False)
-    self.step(active=False)
-    self.step("left", active=False)
-    self.step("left", frames=50)
-    self.assert_off()
-    self.start("left")
-
-  def test_hazards_and_hazards_to_single_signal_do_not_start(self):
-    for signal in ("left", "right"):
-      with self.subTest(signal=signal):
-        self.setUp()
-        self.step()
-        self.step("hazards", frames=20)
-        self.assert_off()
-        self.step(signal, frames=20)
-        self.assert_off()
-        self.start(signal)
-
-  def test_below_minimum_speed_signal_is_not_deferred(self):
-    self.step()
-    self.step("right", speed=LANE_CHANGE_SPEED_MIN - .1, frames=5)
-    self.assert_off()
-    self.step("right", frames=50)
-    self.assert_off()
-    self.start()
-
-  def test_minimum_speed_still_allows_fresh_signal(self):
-    self.step(speed=LANE_CHANGE_SPEED_MIN)
-    self.assertEqual(self.step("right", speed=LANE_CHANGE_SPEED_MIN), LaneChangeState.preLaneChange)
-    self.assertEqual(self.step("right", speed=LANE_CHANGE_SPEED_MIN), LaneChangeState.laneChangeStarting)
-
-  def test_blindspot_blocks_start_until_clear_for_same_request(self):
-    self.step()
-    self.step("right", blindspot=True, frames=20)
-    self.assertEqual(self.helper.lane_change_state, LaneChangeState.preLaneChange)
+    self.helper.lane_change_timer = LANE_CHANGE_START_TIME
+    self.assertEqual(self.step("right", prob=0.), LaneChangeState.preLaneChange)
     self.assertEqual(self.helper.desire, log.Desire.none)
     self.assertEqual(self.step("right"), LaneChangeState.laneChangeStarting)
-    self.complete()
 
-  def test_cancel_pending_request_requires_new_signal(self):
-    for cancel_signal in ("off", "hazards"):
-      with self.subTest(cancel_signal=cancel_signal):
+  def test_held_signal_still_needs_new_nudge_with_setting_off(self):
+    self.start(nudgeless=False, torque=-1.)
+    self.helper.lane_change_timer = LANE_CHANGE_START_TIME
+    self.step("right", nudgeless=False, prob=0.)
+    self.assertEqual(self.step("right", nudgeless=False, frames=20), LaneChangeState.preLaneChange)
+    self.assertEqual(self.step("right", nudgeless=False, torque=-1.), LaneChangeState.laneChangeStarting)
+
+  def test_upstream_updates_pending_direction(self):
+    self.step("right", nudgeless=False)
+    self.assertEqual(self.step("left", nudgeless=False), LaneChangeState.preLaneChange)
+    self.assertEqual(self.helper.lane_change_direction, LaneChangeDirection.left)
+    self.assertEqual(self.step("left", nudgeless=False, torque=1.), LaneChangeState.laneChangeStarting)
+
+  def test_completion_without_signal_finishes(self):
+    self.start()
+    self.step(prob=0., frames=int(LANE_CHANGE_START_TIME / DT_MDL) + 2)
+    self.assert_off()
+
+  def test_completion_requires_time_and_low_probability(self):
+    self.start()
+    self.step(prob=0.)
+    self.assertEqual(self.helper.lane_change_state, LaneChangeState.laneChangeStarting)
+    self.step(prob=1., frames=int(1. / DT_MDL))
+    self.assertEqual(self.helper.lane_change_state, LaneChangeState.laneChangeStarting)
+    self.step(prob=0.)
+    self.assert_off()
+
+  def test_disabling_permission_clears_before_inference(self):
+    for permission in ({"cruise_enabled": False}, {"cruise_enabled": False, "aol_nudgeless": True, "nudgeless": False}):
+      with self.subTest(permission=permission):
         self.setUp()
-        self.step()
-        self.step("right", blindspot=True, frames=5)
-        self.step(cancel_signal)
-        self.assert_off()
-        if cancel_signal == "hazards":
-          self.step("right", frames=5)
-          self.assert_off()
         self.start()
+        self.assertEqual(self.helper.prepare_model_desire(self.carstate, True, **permission), log.Desire.none)
+        self.assert_off()
 
-  def test_direction_switch_without_off_cancels_pending_request(self):
-    self.step()
-    self.step("right", blindspot=True, frames=5)
-    self.step("left", frames=20)
-    self.assert_off()
-    self.start("left")
-
-  def test_speed_drop_cancels_pending_request_without_rearm(self):
-    self.step()
-    self.step("right", blindspot=True, frames=5)
-    self.step("right", speed=LANE_CHANGE_SPEED_MIN - .1)
-    self.assert_off()
-    self.step("right", frames=20)
-    self.assert_off()
+  def test_aol_opt_in_preserves_maneuver_when_cruise_disengages(self):
     self.start()
+    self.assertEqual(self.helper.prepare_model_desire(self.carstate, True, cruise_enabled=False, aol_nudgeless=True),
+                     log.Desire.laneChangeRight)
+    self.step("right", cruise_enabled=False, aol_nudgeless=True)
+    self.assertEqual(self.helper.lane_change_state, LaneChangeState.laneChangeStarting)
 
-  def test_signal_cycle_during_maneuver_is_not_queued(self):
+  def test_inactive_steering_clears_even_with_both_settings(self):
     self.start()
-    self.step("off")
-    self.step("left")
-    self.assertEqual(self.helper.desire, log.Desire.laneChangeRight)
-    self.complete("left")
-    self.step("left", frames=20)
+    self.assertEqual(self.helper.prepare_model_desire(self.carstate, False, cruise_enabled=True, aol_nudgeless=True), log.Desire.none)
     self.assert_off()
-    self.start("left")
 
-  def test_timeout_consumes_request_until_new_signal(self):
+  def test_blindspot_blocks_nudgeless_and_nudged_maneuvers(self):
+    for nudgeless, cruise_enabled in product((False, True), repeat=2):
+      with self.subTest(nudgeless=nudgeless, cruise_enabled=cruise_enabled):
+        self.setUp()
+        settings = {"nudgeless": nudgeless, "cruise_enabled": cruise_enabled, "aol_nudgeless": True, "torque": -1.}
+        self.step("right", blindspot=True, frames=20, **settings)
+        if cruise_enabled or nudgeless:
+          self.assertEqual(self.helper.lane_change_state, LaneChangeState.preLaneChange)
+          self.assertEqual(self.helper.desire, log.Desire.none)
+          self.assertEqual(self.step("right", **settings), LaneChangeState.laneChangeStarting)
+        else:
+          self.assert_off()
+
+  def test_speed_and_hazards_interlocks(self):
+    for kwargs in ({"signal": "hazards"}, {"signal": "right", "speed": LANE_CHANGE_SPEED_MIN - .1}):
+      with self.subTest(kwargs=kwargs):
+        self.setUp()
+        self.step(frames=20, **kwargs)
+        self.assert_off()
+    self.setUp()
+    self.start(speed=LANE_CHANGE_SPEED_MIN)
+
+  def test_pending_maneuver_cancels_on_speed_or_signal_loss(self):
+    for kwargs in ({"signal": "off"}, {"signal": "hazards"}, {"signal": "right", "speed": LANE_CHANGE_SPEED_MIN - .1}):
+      with self.subTest(kwargs=kwargs):
+        self.setUp()
+        self.step("right", blindspot=True)
+        self.step(**kwargs)
+        self.assert_off()
+
+  def test_timeout_resets_maneuver(self):
     self.start()
     self.step("right", frames=int(LANE_CHANGE_TIME_MAX / DT_MDL) + 3)
-    self.assert_off()
-    self.step("right", frames=20)
-    self.assert_off()
-    self.start()
-
-  def test_completion_still_requires_minimum_time_and_low_probability(self):
-    self.start()
-    self.step("right", prob=0.)
-    self.assertEqual(self.helper.lane_change_state, LaneChangeState.laneChangeStarting)
-    self.step("right", prob=1., frames=int(1. / DT_MDL))
-    self.assertEqual(self.helper.lane_change_state, LaneChangeState.laneChangeStarting)
-    self.step("right", prob=0.)
     self.assert_off()
 
 

@@ -58,7 +58,8 @@ only cancels cruise; AOL stays in its current state. A fault suspension requires
 SET/RESUME or an OFF-to-ON toggle to re-enable. The wheel/experimental symbol
 remains independent of the AOL status. The same button is included in both HUD
 layouts, and sleep/offroad transitions cancel pending touches.
-AOL-only steering does not initiate automatic lane changes.
+AOL-only steering does not initiate lane changes unless both Nudgeless Lane
+Changes and its Also in AOL Mode option are enabled on the AOL settings page.
 Driver Cancel and brake pauses during AOL-only steering are quiet. Normal
 cruise disengagement and fault warnings retain their sounds. The unavailable
 hands have a dark-grey body and brighter contour; both forearms fade to clear.

@@ -61,7 +61,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
                           lat_action_t: float, long_action_t: float, v_ego: float,
                           blinkers_active: bool = False, lane_policy_enabled: bool = False,
                           lateral_active: bool = False, steering_pressed: bool = False,
-                          frame_time: float | None = None) -> log.ModelDataV2.Action:
+                          frame_time: float | None = None, lane_change_active: bool = False) -> log.ModelDataV2.Action:
   if 'action' not in model_output:
     plan = model_output['plan'][0]
     desired_accel = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
@@ -77,7 +77,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
     desired_accel = model_output['action'][0,1]
     desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
   desired_curvature = lane_policy.update(model_output, desired_curvature, v_ego,
-                                        blinkers_active, lane_policy_enabled, lateral_active, steering_pressed, frame_time)
+                                        blinkers_active, lane_policy_enabled, lateral_active, steering_pressed, frame_time, lane_change_active)
   stop = should_stop(v_ego, desired_accel)
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   if v_ego > MIN_LAT_CONTROL_SPEED:
@@ -399,11 +399,12 @@ def main(demo=False):
       meta_extra = meta_main
 
     sm.update(0)
-    # Block a previously generated lane-change pulse immediately when cruise
-    # disengages, even if inference fails and skips the post-inference update.
-    # AOL only follows the current lane; lateral permission cannot authorize a
-    # lane change or retain one for the next cruise engagement.
-    desire = DH.prepare_model_desire(sm['carState'], sm['carControl'].latActive, lane_change_enabled=sm['carControl'].enabled)
+    # Settings are sampled together so inference and the state update use the
+    # same permission. AOL-only maneuvers require the separate opt-in.
+    nudgeless = bool(params.get("NudgelessLaneChange", return_default=True))
+    aol_nudgeless = bool(params.get("AolNudgelessLaneChange", return_default=True))
+    desire = DH.prepare_model_desire(sm['carState'], sm['carControl'].latActive,
+                                    cruise_enabled=sm['carControl'].enabled, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
@@ -479,7 +480,7 @@ def main(demo=False):
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego,
                                      blinkers_active, lane_policy_enabled,
                                      sm['carControl'].latActive, sm['carState'].steeringPressed,
-                                     frame_time=meta_main.timestamp_eof / 1e9)
+                                     frame_time=meta_main.timestamp_eof / 1e9, lane_change_active=DH.lane_change_state != log.LaneChangeState.off)
       lane_policy_active = lane_policy_enabled and lane_policy.active
       lane_policy_blending = lane_policy_enabled and lane_policy.blending
       if (lane_policy_active != last_published_lane_policy_active or
@@ -500,7 +501,8 @@ def main(demo=False):
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob, lane_change_enabled=sm['carControl'].enabled)
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob,
+                cruise_enabled=sm['carControl'].enabled, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

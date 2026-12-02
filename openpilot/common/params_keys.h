@@ -51,6 +51,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AlwaysOnLateral", {PERSISTENT, BOOL, "1"}},
     {"AolSteerWhenBraking", {PERSISTENT, BOOL, "0"}},
     {"AolMinSpeedKph", {PERSISTENT, FLOAT, "10"}},
+    {"NudgelessLaneChange", {PERSISTENT, BOOL, "1"}},
+    {"AolNudgelessLaneChange", {PERSISTENT, BOOL, "0"}},
     {"AccessToken", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
     {"AdbEnabled", {PERSISTENT, BOOL}},
     {"AlwaysOnDM", {PERSISTENT, BOOL}},

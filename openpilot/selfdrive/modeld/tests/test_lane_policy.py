@@ -270,7 +270,7 @@ def test_retention_confidence_is_lower_than_fresh_admission():
   assert policy.active
 
 
-@pytest.mark.parametrize('override', ['blinkers_active', 'lane_change_intent', 'disabled'])
+@pytest.mark.parametrize('override', ['blinkers_active', 'lane_change_active', 'lane_change_intent', 'disabled'])
 def test_model_fallback_releases_centering_immediately(override):
   policy = LanePolicy()
   data = perception()
@@ -279,7 +279,7 @@ def test_model_fallback_releases_centering_immediately(override):
   if override == 'lane_change_intent':
     data['desire_state'][0, 3] = .25
   result = policy.update(data, .001, 20., blinkers_active=override == 'blinkers_active',
-                         lane_policy_enabled=override != 'disabled')
+                         lane_policy_enabled=override != 'disabled', lane_change_active=override == 'lane_change_active')
   assert result == .001
   assert not policy.active and not policy.blending
 

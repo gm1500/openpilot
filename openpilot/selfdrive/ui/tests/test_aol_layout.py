@@ -16,7 +16,8 @@ def test_aol_page_preferences_units_and_lane_persistence(monkeypatch, tmp_path):
   monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
   monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
   layout = ui.AOLLayout()
-  assert [item.title for item in layout.items] == ['Always on Steering', 'Steer when braking', 'Steer above']
+  assert [item.title for item in layout.items] == ['Always on Steering', 'Steer when braking', 'Steer above',
+                                                  'Nudgeless Lane Changes', 'Also in AOL Mode']
   assert not AOLSettings.read(params).steer_when_braking
   layout.braking.action_item.toggle._callback(True)
   assert AOLSettings.read(Params(str(tmp_path/'params'))).steer_when_braking
@@ -39,6 +40,42 @@ def test_aol_page_preferences_units_and_lane_persistence(monkeypatch, tmp_path):
   layout.enable.action_item.toggle._callback(False)
   layout._update_state()
   assert not layout.braking.action_item.enabled and not speed.enabled
+
+
+def test_nudgeless_settings_defaults_dependencies_and_persistence(monkeypatch, tmp_path):
+  params = Params(str(tmp_path/'params'))
+  monkeypatch.setattr(ui, 'Params', lambda: params)
+  monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
+  monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
+  layout = ui.AOLLayout()
+  assert layout.nudgeless.action_item.get_state()
+  assert not layout.aol_nudgeless.action_item.get_state()
+  assert layout.aol_nudgeless.action_item.enabled
+  layout.aol_nudgeless.set_position(100, 200)
+  layout.aol_nudgeless.set_parent_rect(rl.Rectangle(100, 0, 1000, 800))
+  assert layout.aol_nudgeless.rect.x == 100 + ui.AOLLaneChangeOption.INDENT
+  assert layout.aol_nudgeless.rect.width == 1000 - ui.AOLLaneChangeOption.INDENT
+
+  layout.aol_nudgeless.action_item.toggle._callback(True)
+  for aol_enabled, nudgeless_enabled in ((False, False), (False, True), (True, False), (True, True)):
+    params.put_bool('AlwaysOnLateral', aol_enabled, block=True)
+    layout.nudgeless.action_item.toggle._callback(nudgeless_enabled)
+    layout._update_state()
+    assert layout.nudgeless.action_item.enabled  # Cruise setting is independent of AOL.
+    assert layout.nudgeless.action_item.get_state() == nudgeless_enabled
+    assert layout.aol_nudgeless.action_item.enabled == (aol_enabled and nudgeless_enabled)
+    assert layout.aol_nudgeless.action_item.get_state()  # Disabling a parent preserves the choice.
+
+  for flag in (ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION, ParamKeyFlag.CLEAR_ON_MANAGER_START):
+    params.clear_all(flag)
+    saved = Params(str(tmp_path/'params'))
+    assert saved.get_bool('NudgelessLaneChange')
+    assert saved.get_bool('AolNudgelessLaneChange')
+
+  layout.aol_nudgeless.action_item.toggle._callback(False)
+  layout._update_state()
+  assert not layout.aol_nudgeless.action_item.get_state()
+  assert not params.get_bool('AolNudgelessLaneChange')
 
 
 def test_rearming_hands_flash_only_for_fresh_recovery():
