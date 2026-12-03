@@ -195,6 +195,12 @@ def hw_state_thread(end_event, hw_queue):
       except Exception:
         cloudlog.exception("Error getting hardware state")
 
+      # Keep modem compatibility work out of the critical thermal/engagement thread.
+      try:
+        HARDWARE.update_network_configuration()
+      except Exception:
+        cloudlog.exception("Error updating network configuration")
+
     count += 1
     time.sleep(DT_HW)
 
