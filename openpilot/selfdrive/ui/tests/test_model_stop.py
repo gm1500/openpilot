@@ -219,3 +219,19 @@ class TestModelStop(unittest.TestCase):
     sm.recv_time['longitudinalPlan'] = 99.
     stop.update(sm, 1, 100.)
     self.assertIsNone(stop.marker)
+
+
+def test_experimental_mode_displays_planner_green_stage_then_committed_target():
+  sm, display = SM(model(speed=12., decel=1.)), ModelStop()
+  sm['selfdriveState'].enabled = sm['selfdriveState'].experimentalMode = True
+  sm['carControl'] = NS(longActive=True)
+  sm['longitudinalPlan'] = NS(stopTarget=NS(active=False, approaching=True, approachDistance=70.), e2eStopActive=False)
+  for service in ('carControl', 'longitudinalPlan'):
+    sm.valid[service], sm.recv_frame[service] = True, 10
+  sm.stamp(100.)
+  display.update(sm, 1, 100.)
+  assert display.marker.trajectory_only and display.marker.label == 'E2E APPROACH'
+  sm['longitudinalPlan'].stopTarget = NS(active=True, approaching=False, distance=64.)
+  sm.stamp(100.05)
+  display.update(sm, 1, 100.05)
+  assert display.marker.label == 'STOP TARGET' and display.marker.distance == 64.

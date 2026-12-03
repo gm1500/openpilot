@@ -81,7 +81,7 @@ def stop_bar_fade_allowed(sm, started_frame, now, previous):
   if any(len(getattr(orientation, axis, ())) != len(model.position.x) or
          not all(math.isfinite(v) for v in getattr(orientation, axis, ())) for axis in ('y', 'z')):
     return False
-  return not (getattr(state, 'enabled', False) and not state.experimentalMode and
+  return not (getattr(state, 'enabled', False) and
               not fresh_ui_message(sm, 'longitudinalPlan', started_frame, now))
 
 
@@ -126,7 +126,9 @@ class StopBarPresentation:
         self._edge_initialized = True
       else:
         self.edges += dt / (EDGE_RC + dt) * (target_edges - self.edges)
-      self._fade += dt / (FADE_RC + dt) * (1. - self._fade)
+      # Show a fresh candidate/target immediately, including after withdrawal.
+      # Fade only when an ordinary confirmed target disappears.
+      self._fade = 1.
     elif (allow_fade_out and not discontinuity and self.marker is not None and
           not self.marker.trajectory_only and not self.marker.held):
       self._fade *= 1. - dt / (FADE_RC + dt)

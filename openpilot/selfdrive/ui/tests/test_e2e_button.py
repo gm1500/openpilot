@@ -173,10 +173,17 @@ def test_preference_never_fakes_active_control(widget):
   (True, False, 'experimental.png'),  # Explicit E2E remains selected before engagement.
   (True, True, 'experimental.png'),
 ])
-def test_mode_icon_preserves_manual_selection_during_automatic_e2e(widget, requested, runtime_active, asset):
+@pytest.mark.parametrize('stop_stage', ['none', 'approach', 'target'])
+def test_mode_icon_preserves_manual_selection_during_automatic_e2e(widget, requested, runtime_active, asset, stop_stage):
   widget.ui.experimental_mode = requested
   widget.sm['selfdriveState'].experimentalMode = runtime_active
   widget.sm['carControl'].longActive = runtime_active
+  widget.sm['longitudinalPlan'] = NS(e2eStopActive=stop_stage == 'target',
+                                    stopTarget=NS(active=stop_stage == 'target', approaching=stop_stage == 'approach'))
+  widget.sm.valid['longitudinalPlan'] = True
+  widget.sm.recv_frame['longitudinalPlan'] = 10
+  widget.sm.recv_time['longitudinalPlan'] = 100.
+  widget.sm.logMonoTime['longitudinalPlan'] = 100_000_000_000
   state = button.read_button_state(widget.ui, 100.)
   assert state.active is runtime_active
   app = NS(texture=Mock(return_value=NS(width=144, height=144)))

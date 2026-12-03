@@ -269,7 +269,7 @@ class TestStopBar(unittest.TestCase):
         self.assertIsNone(self.stop.marker)
         self.set_lead(12.1)
         self.stop.update(self.sm, 1, 100.02)
-        self.assertEqual(self.stop.marker.label, 'MODEL STOP')
+        self.assertEqual(self.stop.marker.label, 'STOP TARGET' if experimental else 'MODEL STOP')
 
   def test_held_position_is_checked_after_model_withdraws_its_stop(self):
     self.release_target()

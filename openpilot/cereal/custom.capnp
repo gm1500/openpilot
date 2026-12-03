@@ -85,11 +85,11 @@ struct StopTargetState {
   distance @1 :Float32; # remaining ego travel to the tracked target, -1 when inactive
   holding @2 :Bool;
   horizonCandidate @3 :Bool;
-  horizonStable @4 :Bool; # retired diagnostic; reserved for old logs
+  horizonStable @4 :Bool; # strict stop or temporally qualified converging endpoint
   horizonDistance @5 :Float32; # unshifted candidate stop travel, -1 when absent
   horizonRemaining @6 :Float32; # seconds of compact trajectory after endpoint onset
-  horizonStableTime @7 :Float32; # retired diagnostic; reserved for old logs
-  horizonSpread @8 :Float32; # retired diagnostic; reserved for old logs
+  horizonStableTime @7 :Float32; # fresh candidate duration, seconds
+  horizonSpread @8 :Float32; # travel-compensated endpoint spread, metres
   approaching @9 :Bool; # E2E approach enabled; no stationary virtual obstacle
   approachDistance @10 :Float32; # age-compensated endpoint preview, not a committed stop
 }
@@ -194,5 +194,6 @@ struct LanePolicyState {
   enum BoundarySource {
     none @0;
     painted @1;
+    learnedWidth @2; # opposite current painted line plus a qualified remembered width
   }
 }

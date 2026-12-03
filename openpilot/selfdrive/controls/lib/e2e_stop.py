@@ -78,14 +78,14 @@ class E2EStopTarget:
 
     stop_distance = intent.stop_distance
     self.horizon.update(model, now=now, model_time=model_time, v_ego=v_ego)
-    endpoint = self.horizon.observation.distance
+    endpoint = self.horizon.candidate.distance
     approach = 0. <= endpoint <= MAX_STOP_DISTANCE
     # StopHorizon is the qualified want-to-stop signal on this model API: a
     # sustained, compact, slow terminal path, not merely a finite path endpoint.
     # Acquire its original position as soon as it qualifies, before shouldStop
     # or a near-zero velocity tail. Keep the existing filter and release gates.
-    if stop_distance < 0. and approach:
-      stop_distance = endpoint
+    if stop_distance < 0. and 0. <= self.horizon.observation.distance <= MAX_STOP_DISTANCE:
+      stop_distance = self.horizon.observation.distance
 
     speed = max(0., v_ego)
     dt = now - self.update_time if self.update_time is not None else 0.

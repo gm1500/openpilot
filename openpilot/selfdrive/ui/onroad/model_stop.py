@@ -79,7 +79,7 @@ class ModelStop:
     candidate = None
     # Confirmed stops keep the published distance. Both stages project within
     # the latest path; green additionally filters/retains its preview distance.
-    if getattr(state, 'enabled', False) and not state.experimentalMode:
+    if getattr(state, 'enabled', False):
       self._distance = self._timestamp = None
       if not fresh('longitudinalPlan'):
         self.reset()

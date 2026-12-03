@@ -21,6 +21,18 @@ NARROW_RETAIN_MEDIAN, NARROW_RETAIN_LOW = 2.50, 2.45  # m, tolerance for live mo
 NARROW_RETAIN_SPREAD = 0.20                  # m, require near-parallel painted boundaries
 NARROW_RETAIN_STD = 0.10                     # m, maximum near-field uncertainty of either painted line
 ARM_TIME = 0.75                             # s of strong two-line confidence
+WIDTH_LEARN_TIME = 3.0                      # s of precise, consistent two-line measurements
+WIDTH_LEARN_GAP = 0.75                      # s pause allowed; missing frames earn no confidence
+WIDTH_LEARN_STD = 0.20                      # m; average only stable, high-probability paired paint
+WIDTH_LEARN_SPREAD = 0.35                   # m across the fitted horizon
+WIDTH_LEARN_CHANGE = 0.25                   # m; new geometry must relearn the width
+WIDTH_MEMORY_TIME = 60.0                    # s without a strong two-line refresh
+WIDTH_MEMORY_DISTANCE = 1500.0              # m without a strong two-line refresh
+SINGLE_LINE_PROB = 0.92
+SINGLE_LINE_RETAIN_PROB = 0.85
+SINGLE_LINE_STD = 0.12
+PAINT_GAP_TIME = 0.30                       # s; only with plausible current geometry
+PAINT_GAP_PROB = 0.50
 WIDTH_FIT_START, WIDTH_FIT_END = 8.0, 55.0    # m
 ANCHOR_BLEND_START, ANCHOR_BLEND_END = 10.0, 45.0  # m, spatial transition to lane geometry
 ANCHOR_FIT_START, ANCHOR_FIT_END = 8.0, 55.0  # m, shared lane/E2E fit, no extrapolation
@@ -185,6 +197,15 @@ class LanePolicy:
     self.arm_time = self.correction = 0.0
     self.last_turn_sign = self.last_curve_sign = 0
     self.turn_release = 0.0
+    self.learned_width = None
+    self.width_time = self.width_age = self.width_travel = self.gap_time = 0.0
+    self.arm_gap = self.width_gap = 0.0
+    self.line_age = [math.inf, math.inf]
+    self.geometry_time = None
+    self.geometry_dt = DT
+    self.last_center_offset = None
+    self.anchor_side = None
+    self.left_source = self.right_source = 'none'
     self.reset_motion()
     self.reset_bias()
 
@@ -220,10 +241,11 @@ class LanePolicy:
         f"offset={offset:+.3f}m rate={rate:+.3f}m/s bias={self.bias:+.6f}",
         f"geom_rate={geometric_rate:+.3f}m/s rate_bias={self.motion_bias:+.3f}m/s motion_ready={int(ready)}",
         f"bias_arm={self.bias_arm_time:.2f}s bias_pause={self.bias_pause_time:.2f}s",
+        f"sources={self.left_source}/{self.right_source} width={self.learned_width} width_age={self.width_age:.2f}s",
       )))
       self.last_anchor_time = now
 
-  def _centerline(self, output: dict[str, np.ndarray], x: np.ndarray) -> tuple[np.ndarray | None, bool]:
+  def _centerline(self, output: dict[str, np.ndarray], x: np.ndarray, speed: float = 0.) -> tuple[np.ndarray | None, bool]:
     left, right = output['lane_lines'][0, 1:3, :, 0].astype(np.float64)
     left_prob, right_prob = inner_probs(output)
     fit = (x >= WIDTH_FIT_START) & (x <= WIDTH_FIT_END)
@@ -231,28 +253,91 @@ class LanePolicy:
       raise ValueError("lane-line horizon does not match ModelConstants.X_IDXS")
     valid_left = np.isfinite(left_prob) and left_prob >= RETAIN_LINE_PROB and np.all(np.isfinite(left[fit]))
     valid_right = np.isfinite(right_prob) and right_prob >= RETAIN_LINE_PROB and np.all(np.isfinite(right[fit]))
+    stds = np.asarray(output.get('lane_lines_stds', []))
+    near_stds = stds[0, 1:3, 0, 0] if stds.shape == output['lane_lines'].shape else np.full(2, np.inf)
+    precise = np.isfinite(near_stds) & (near_stds >= 0.) & (near_stds <= WIDTH_LEARN_STD)
+    for side, probability in enumerate((left_prob, right_prob)):
+      self.line_age[side] += self.geometry_dt
+      if probability >= SINGLE_LINE_PROB and 0. <= near_stds[side] <= SINGLE_LINE_STD:
+        self.line_age[side] = 0.0
+    self.width_age += self.geometry_dt
+    self.width_travel += max(0., speed) * self.geometry_dt
+    center, strong = None, False
     if valid_left and valid_right:
       strong = min(left_prob, right_prob) >= ARM_LINE_PROB
-      _, valid_width = lane_width(left, right, fit, retaining=self.active and strong)
+      width, valid_width = lane_width(left, right, fit, retaining=self.active and strong)
       if not valid_width and self.active and strong:
         # A narrow estimate needs precise near-field paint and near-parallel
         # geometry across the current fit; no previous width is carried over.
-        stds = np.asarray(output.get('lane_lines_stds', []))
         if stds.shape == output['lane_lines'].shape:
-          near_stds = stds[0, 1:3, 0, 0]
           if np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.0) & (near_stds <= NARROW_RETAIN_STD)):
             _, valid_width = lane_width(left, right, fit, stable_narrow=True)
+      if (not valid_width and self.active and self.learned_width is not None and
+          self.width_time >= WIDTH_LEARN_TIME and self.width_age <= WIDTH_MEMORY_TIME and
+          self.width_travel <= WIDTH_MEMORY_DISTANCE and min(left_prob, right_prob) >= SINGLE_LINE_RETAIN_PROB and
+          max(left_prob, right_prob) >= ARM_LINE_PROB and np.all(np.isfinite(near_stds)) and
+          np.all((near_stds >= 0.) & (near_stds <= .18)) and abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE):
+        # A short, small narrowing with precise live paint need not erase a
+        # trusted width. Use the current midpoint, not the remembered boundaries.
+        _, valid_width = lane_width(left, right, fit, stable_narrow=True)
       if valid_width:
-        return 0.5 * (left + right), strong
-    # Width is checked only from this frame. Missing paint cannot be replaced
-    # with a remembered width, a road edge, or an inferred boundary.
+        center = 0.5 * (left + right)
+        spread = float(np.ptp((right - left)[fit]))
+        width_confident = min(left_prob, right_prob) >= .90 and max(left_prob, right_prob) >= .95
+        if width_confident and np.all(precise) and spread <= WIDTH_LEARN_SPREAD:
+          if self.learned_width is None or abs(width - self.learned_width) > WIDTH_LEARN_CHANGE:
+            self.learned_width, self.width_time = width, 0.0
+          alpha = self.geometry_dt / (1.0 + self.geometry_dt)
+          self.learned_width += alpha * (width - self.learned_width)
+          self.width_time = min(WIDTH_LEARN_TIME, self.width_time + self.geometry_dt)
+          self.width_age = self.width_travel = 0.0
+          self.width_gap = 0.0
+        else:
+          self.width_gap += self.geometry_dt
+          if self.width_gap > WIDTH_LEARN_GAP and self.width_time < WIDTH_LEARN_TIME:
+            self.width_time = 0.0
+        self.left_source = self.right_source = 'painted'
+        self.anchor_side = None
+        self.gap_time = 0.0
+      else:
+        return None, False  # two visible lines disagree; memory must not conceal a split
+    elif (self.active and self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
+          self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE):
+      probabilities = (left_prob, right_prob)
+      lines = (left, right)
+      for side in (0, 1):
+        threshold = SINGLE_LINE_RETAIN_PROB if self.anchor_side == side or self.line_age[side] <= PAINT_GAP_TIME else SINGLE_LINE_PROB
+        if (probabilities[side] >= threshold and probabilities[1 - side] < RETAIN_LINE_PROB and
+            0. <= near_stds[side] <= SINGLE_LINE_STD and np.all(np.isfinite(lines[side]))):
+          center = lines[side] + (0.5 if side == 0 else -0.5) * self.learned_width
+          self.left_source, self.right_source = ('painted', 'learnedWidth') if side == 0 else ('learnedWidth', 'painted')
+          self.anchor_side = side
+          self.gap_time = 0.0
+          break
+      if center is None and min(probabilities) >= PAINT_GAP_PROB and np.all(near_stds <= SINGLE_LINE_STD) and np.all(precise):
+        width, valid_width = lane_width(left, right, fit, retaining=True)
+        self.gap_time += self.geometry_dt
+        if valid_width and abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE and self.gap_time <= PAINT_GAP_TIME:
+          center = 0.5 * (left + right)  # bridge confidence dips with fresh geometry, never a frozen path
+          self.left_source = self.right_source = 'painted'
+    else:
+      self.width_time = 0.0 if self.width_time < WIDTH_LEARN_TIME else self.width_time
+    if center is not None:
+      offset, _ = near_geometry(center, x)
+      if not strong and (self.anchor_side is not None or self.gap_time > 0.0):
+        if (abs(offset) > 1.2 or self.last_center_offset is None or
+            abs(offset - self.last_center_offset) > max(.25, .1 * max(0., speed) * self.geometry_dt)):
+          return None, False
+      self.last_center_offset = offset
+      return center, strong
     return None, False
 
   def fill_state(self, state, enabled: bool, lateral_active: bool, steering_pressed: bool) -> None:
     state.valid, state.enabled = True, enabled
     state.active = enabled and self.active and lateral_active and not steering_pressed
-    source = 'painted' if enabled and (self.active or self.arm_time > 0.0) else 'none'
-    state.leftSource = state.rightSource = source
+    visible = enabled and (self.active or self.arm_time > 0.0)
+    state.leftSource = self.left_source if visible else 'none'
+    state.rightSource = self.right_source if visible else 'none'
 
   def update_motion(self, offset: float, geometric_rate: float, allowed: bool,
                     frame_time: float | None = None) -> tuple[float, bool]:
@@ -356,6 +441,15 @@ class LanePolicy:
     try:
       if not all(math.isfinite(value) for value in (v_ego, e2e_curvature)):
         raise ValueError("non-finite speed or E2E curvature")
+      if frame_time is not None:
+        if not math.isfinite(frame_time):
+          raise ValueError("invalid lane frame time")
+        dt = frame_time - self.geometry_time if self.geometry_time is not None else DT
+        if not 0. <= dt <= MOTION_MAX_GAP:
+          return self._fallback(e2e_curvature, "stock-e2e fallback: stale lane geometry")
+        self.geometry_time, self.geometry_dt = frame_time, dt
+      else:
+        self.geometry_dt = DT
       # Desire slots 3/4 are lane-change left/right in the model output layout.
       desire = model_output['desire_state'][0]
       lane_change_prob = float(desire[3] + desire[4])
@@ -364,11 +458,20 @@ class LanePolicy:
       if lane_change_prob > MAX_LANE_CHANGE_PROB:
         return self._fallback(e2e_curvature, "stock-e2e fallback: lane-change intent")
       x = np.asarray(ModelConstants.X_IDXS, dtype=np.float64)
-      center, strong = self._centerline(model_output, x)
+      center, strong = self._centerline(model_output, x, v_ego)
       if center is None:
         return self._fallback(e2e_curvature, "stock-e2e fallback: lane geometry or confidence")
       if not self.active:
-        self.arm_time = min(self.arm_time + DT, ARM_TIME) if strong else 0.0
+        left_prob, right_prob = inner_probs(model_output)
+        trusted_pair = (self.width_time >= WIDTH_LEARN_TIME and self.width_age == 0. and
+                        min(left_prob, right_prob) >= .90 and max(left_prob, right_prob) >= .95)
+        if strong or trusted_pair:
+          self.arm_time = min(self.arm_time + self.geometry_dt, ARM_TIME)
+          self.arm_gap = 0.0
+        else:
+          self.arm_gap += self.geometry_dt
+          if min(inner_probs(model_output)) < SINGLE_LINE_RETAIN_PROB or self.arm_gap > PAINT_GAP_TIME:
+            self.arm_time = 0.0
         if self.arm_time < ARM_TIME:
           self._mode("stock-e2e fallback: arming lane confidence")
           return float(e2e_curvature)
