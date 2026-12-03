@@ -1,5 +1,6 @@
 """Constrain a qualified model stop without changing real-lead following policy."""
 import math
+from collections import deque
 
 from openpilot.selfdrive.controls.lib.model_intent import model_intent
 from openpilot.selfdrive.controls.lib.lead_stop import lead_covers_stop, lead_blocks_stop
@@ -13,6 +14,11 @@ STOP_WITHDRAWAL_TIME = 2.
 STOP_WITHDRAWAL_BRAKE = -.2
 STOP_WITHDRAWAL_SPEED = 1.5
 STOP_WITHDRAWAL_DISTANCE = 3.
+RELOCATE_TIME = .5
+RELOCATE_SPREAD = 3.
+RELOCATE_TRIGGER = 3.
+RELOCATE_RATE = 8.  # maximum change in the road-fixed target position, m/s
+RELOCATE_MIN_SPEED = 2.
 
 
 def supports_recent_stop(model, v_ego, distance):
@@ -63,6 +69,32 @@ class E2EStopTarget:
     self.filtered_distance = -1.
     self.timestamp = self.update_time = self.speed = None
     self.last_stop_observation = None
+    self.travel = 0.
+    self.observations = deque()
+    self.relocating = False
+
+  def _observe_position(self, observed, model_time, speed, e2e_stop):
+    """Confirm a revised stop location, rejecting an endpoint that follows ego."""
+    if speed < RELOCATE_MIN_SPEED or e2e_stop or self.holding:
+      self.observations.clear()
+      self.relocating = False
+      return False
+    self.observations.append((model_time, self.travel, self.travel + observed))
+    while len(self.observations) > 1 and model_time - self.observations[1][0] >= RELOCATE_TIME:
+      self.observations.popleft()
+    if model_time - self.observations[0][0] < RELOCATE_TIME - 1e-6:
+      return False
+    positions = [p for _, _, p in self.observations]
+    if max(positions) - min(positions) > RELOCATE_SPREAD:
+      return False
+    # A stationary road position has slope zero; a constant ego-relative
+    # endpoint has slope one. The spread check alone accepts the latter when
+    # driving slowly. Fit every fresh frame so one noisy endpoint cannot pass.
+    travels = [x for _, x, _ in self.observations]
+    mean_x, mean_p = sum(travels) / len(travels), sum(positions) / len(positions)
+    variance = sum((x - mean_x)**2 for x in travels)
+    covariance = sum((x - mean_x) * (p - mean_p) for x, p in zip(travels, positions, strict=True))
+    return variance > .01 and abs(covariance) <= .5 * variance
 
   def update(self, *, eligible, model, now, model_time, v_ego, e2e_accel, e2e_stop, lead_stop_distance=None, lead_distance=None):
     if (not eligible or not all(math.isfinite(x) for x in (now, model_time, v_ego, e2e_accel)) or
@@ -103,7 +135,10 @@ class E2EStopTarget:
       covered = True
       self.active = False
       self.distance = self.filtered_distance = -1.
+      self.observations.clear()
+      self.relocating = False
     if self.active:
+      self.travel += travel
       self.distance = max(0., self.distance - travel)
       self.filtered_distance = max(0., self.filtered_distance - travel)
     if (self.active and stop_distance < 0. and not e2e_stop and self.last_stop_observation is not None and
@@ -128,16 +163,25 @@ class E2EStopTarget:
         self.last_stop_observation = model_time
         # Compensate for travel since the observation without adding an offset.
         observed = max(0., stop_distance - speed * (now - model_time))
+        relocation_ready = self._observe_position(observed, model_time, speed, e2e_stop)
         if not self.active:
           self.distance = self.filtered_distance = observed
           self.active = True
         else:
           # Filter both signs of observation error before accepting an earlier
           # target. Filtering only negative errors would ratchet the target
-          # closer on every noise cycle. The committed stop cannot recede.
+          # closer on every noise cycle. A materially revised, road-fixed
+          # position may move the target forward while still approaching.
           alpha = dt / (TARGET_FILTER_TIME + dt)
           self.filtered_distance += alpha * (observed - self.filtered_distance)
-          self.distance = min(self.distance, self.filtered_distance)
+          if relocation_ready and (self.relocating or self.filtered_distance - self.distance > RELOCATE_TRIGGER):
+            self.distance = min(self.filtered_distance, self.distance + RELOCATE_RATE * dt)
+            self.relocating = self.filtered_distance - self.distance > .25
+          else:
+            self.distance = min(self.distance, self.filtered_distance)
+      else:
+        self.observations.clear()
+        self.relocating = False
     self.approaching = self.requested and approach and not self.active and not e2e_stop
     self.approach_distance = max(0., endpoint - speed * (now - model_time)) if self.approaching else -1.
     self.holding = self.requested and (e2e_stop or (self.active and self.distance <= .5 and speed < .3))
