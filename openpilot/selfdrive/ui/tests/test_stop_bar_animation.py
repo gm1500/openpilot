@@ -217,7 +217,9 @@ def test_calibration_uses_its_slower_publication_cadence(healthy_sm, marker):
                                     'longitudinalPlan', 'extrinsicsCalibration'])
 @pytest.mark.parametrize('failure', ['missing', 'invalid', 'old_drive', 'stale_receive', 'stale_publish',
                                     'future_receive', 'future_publish'])
-def test_fade_gate_rejects_unusable_envelopes(healthy_sm, marker, service, failure):
+@pytest.mark.parametrize('experimental_mode', [False, True])
+def test_fade_gate_rejects_unusable_envelopes(healthy_sm, marker, service, failure, experimental_mode):
+  healthy_sm['selfdriveState'].experimentalMode = experimental_mode
   if failure == 'missing':
     del healthy_sm.valid[service]
   elif failure == 'invalid':

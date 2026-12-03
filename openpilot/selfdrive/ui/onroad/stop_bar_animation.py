@@ -81,7 +81,7 @@ def stop_bar_fade_allowed(sm, started_frame, now, previous):
   if any(len(getattr(orientation, axis, ())) != len(model.position.x) or
          not all(math.isfinite(v) for v in getattr(orientation, axis, ())) for axis in ('y', 'z')):
     return False
-  return not (getattr(state, 'enabled', False) and not state.experimentalMode and
+  return not (getattr(state, 'enabled', False) and
               not fresh_ui_message(sm, 'longitudinalPlan', started_frame, now))
 
 
