@@ -20,6 +20,8 @@ MAX_WIDTH_CHANGE = 0.75                     # m across the fitted horizon
 NARROW_RETAIN_MEDIAN, NARROW_RETAIN_LOW = 2.50, 2.45  # m, tolerance for live model width estimates only
 NARROW_RETAIN_SPREAD = 0.20                  # m, require near-parallel painted boundaries
 NARROW_RETAIN_STD = 0.10                     # m, maximum near-field uncertainty of either painted line
+LEARNED_NARROW_SPREAD = 0.35                 # m, only when the live width agrees with a completed width history
+ARM_WIDTH_TIME = 0.25                       # s of normal admission before bridging a brief width-margin dip
 ARM_TIME = 0.75                             # s of strong two-line confidence
 WIDTH_LEARN_TIME = 3.0                      # s of precise, consistent two-line measurements
 WIDTH_LEARN_GAP = 0.75                      # s pause allowed; missing frames earn no confidence
@@ -92,7 +94,7 @@ def inner_probs(model_output: dict[str, np.ndarray]) -> tuple[float, float]:
 
 
 def lane_width(left: np.ndarray, right: np.ndarray, fit: np.ndarray, *, retaining: bool = False,
-               stable_narrow: bool = False) -> tuple[float, bool]:
+               stable_narrow: bool = False, narrow_spread: float = NARROW_RETAIN_SPREAD) -> tuple[float, bool]:
   low, median, high = np.percentile((right - left)[fit], (10.0, 50.0, 90.0))
   # Keep a margin when acquiring paint. With strong live paint, a small narrowing
   # need not reset active centering. No previous width or geometry is reused.
@@ -101,7 +103,7 @@ def lane_width(left: np.ndarray, right: np.ndarray, fit: np.ndarray, *, retainin
            high <= MAX_LANE_WIDTH - MIN_WIDTH_MARGIN and high - low <= MAX_WIDTH_CHANGE)
   if stable_narrow:
     valid |= (NARROW_RETAIN_MEDIAN <= median <= MAX_LANE_WIDTH and low >= NARROW_RETAIN_LOW and
-              high <= MAX_LANE_WIDTH - MIN_WIDTH_MARGIN and high - low <= NARROW_RETAIN_SPREAD)
+              high <= MAX_LANE_WIDTH - MIN_WIDTH_MARGIN and high - low <= narrow_spread)
   return float(median), bool(valid)
 
 
@@ -266,25 +268,43 @@ class LanePolicy:
     if valid_left and valid_right:
       strong = min(left_prob, right_prob) >= ARM_LINE_PROB
       width, valid_width = lane_width(left, right, fit, retaining=self.active and strong)
+      trusted_width = (self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
+                       self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE and
+                       abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE)
+      precise_anchor = any(probability >= SINGLE_LINE_PROB and 0. <= std <= SINGLE_LINE_STD
+                           for probability, std in zip((left_prob, right_prob), near_stds, strict=True))
+      if not valid_width and self.active and trusted_width and precise_anchor:
+        # One boundary can lose confidence while both still describe the learned
+        # lane. Keep the active width bounds instead of reapplying cold admission
+        # margins; use the current midpoint, never a frozen path.
+        _, valid_width = lane_width(left, right, fit, retaining=True)
       if not valid_width and self.active and strong:
         # A narrow estimate needs precise near-field paint and near-parallel
         # geometry across the current fit; no previous width is carried over.
         if stds.shape == output['lane_lines'].shape:
           if np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.0) & (near_stds <= NARROW_RETAIN_STD)):
             _, valid_width = lane_width(left, right, fit, stable_narrow=True)
-      if (not valid_width and self.active and self.learned_width is not None and
-          self.width_time >= WIDTH_LEARN_TIME and self.width_age <= WIDTH_MEMORY_TIME and
-          self.width_travel <= WIDTH_MEMORY_DISTANCE and min(left_prob, right_prob) >= SINGLE_LINE_RETAIN_PROB and
+      if (not valid_width and self.active and trusted_width and min(left_prob, right_prob) >= SINGLE_LINE_RETAIN_PROB and
           max(left_prob, right_prob) >= ARM_LINE_PROB and np.all(np.isfinite(near_stds)) and
-          np.all((near_stds >= 0.) & (near_stds <= .18)) and abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE):
+          np.all((near_stds >= 0.) & (near_stds <= .18))):
         # A short, small narrowing with precise live paint need not erase a
         # trusted width. Use the current midpoint, not the remembered boundaries.
-        _, valid_width = lane_width(left, right, fit, stable_narrow=True)
+        _, valid_width = lane_width(left, right, fit, stable_narrow=True, narrow_spread=LEARNED_NARROW_SPREAD)
+      width_gap = False
+      if (not valid_width and not self.active and self.arm_time >= ARM_WIDTH_TIME and strong and
+          self.learned_width is not None and abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE and
+          np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.) & (near_stds <= SINGLE_LINE_STD))):
+        _, valid_width = lane_width(left, right, fit, retaining=True)
+        width_gap = valid_width
+        # Do not throw away already qualified frames for a brief dip into the
+        # active width margin. The dip earns no arming or width confidence and
+        # the existing paint-gap timer still limits how long it can be bridged.
+        strong = False
       if valid_width:
         center = 0.5 * (left + right)
         spread = float(np.ptp((right - left)[fit]))
         width_confident = min(left_prob, right_prob) >= .90 and max(left_prob, right_prob) >= .95
-        if width_confident and np.all(precise) and spread <= WIDTH_LEARN_SPREAD:
+        if not width_gap and width_confident and np.all(precise) and spread <= WIDTH_LEARN_SPREAD:
           if self.learned_width is None or abs(width - self.learned_width) > WIDTH_LEARN_CHANGE:
             self.learned_width, self.width_time = width, 0.0
           alpha = self.geometry_dt / (1.0 + self.geometry_dt)

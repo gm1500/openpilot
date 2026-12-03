@@ -443,3 +443,72 @@ def test_repeated_frame_cannot_learn_width_or_arm_the_policy():
   for _ in range(100):
     step(policy, data, frame_time=10.)
   assert not policy.active and policy.width_time <= DT
+
+
+def test_learned_width_preserves_active_margin_when_one_boundary_confidence_dips():
+  policy = LanePolicy()
+  step(policy, perception(width=2.8), frames=100)
+  data = perception(offset=-.15, width=2.69)
+  data['lane_lines_prob'][0, 5] = .82
+  data['lane_lines_stds'][0, 2, :, 0] = .32
+  step(policy, data, frames=20)
+  assert policy.active
+  assert policy.last_center_offset == pytest.approx(-.15)
+  assert policy.correction < 0.
+  assert policy.width_age == pytest.approx(1.)  # weaker paint cannot refresh the remembered width
+  assert policy.learned_width == pytest.approx(2.8)
+
+
+@pytest.mark.parametrize('untrusted', ['unlearned', 'different_width', 'uncertain_anchor', 'expired'])
+def test_weaker_pair_cannot_use_active_margin_without_a_matching_trusted_width(untrusted):
+  policy = LanePolicy()
+  step(policy, perception(width=3.6 if untrusted == 'different_width' else 2.8),
+       frames=40 if untrusted == 'unlearned' else 100)
+  if untrusted == 'expired':
+    policy.width_age = 60.
+  data = perception(width=2.69)
+  data['lane_lines_prob'][0, 5] = .82
+  data['lane_lines_stds'][0, 2, :, 0] = .32
+  if untrusted == 'uncertain_anchor':
+    data['lane_lines_stds'][0, 1, :, 0] = .2
+  assert step(policy, data) == 0.
+  assert not policy.active
+
+
+def test_completed_width_history_bridges_precise_narrow_geometry_variation():
+  policy = LanePolicy()
+  step(policy, perception(width=2.8), frames=100)
+  data = perception(width=2.6, std=.09)
+  x = np.asarray(ModelConstants.X_IDXS)
+  fit = (x >= 8.) & (x <= 55.)
+  data['lane_lines'][0, 2, fit, 0] = data['lane_lines'][0, 1, fit, 0] + np.linspace(2.5, 2.87, sum(fit))
+  assert step(policy, data) > 0.
+  assert policy.active
+  # The extra tolerance cannot conceal a growing split or a different lane width.
+  data['lane_lines'][0, 2, fit, 0] = data['lane_lines'][0, 1, fit, 0] + np.linspace(2.45, 3.1, sum(fit))
+  assert step(policy, data) == 0.
+  assert not policy.active and policy.learned_width is None
+
+
+def test_partial_arming_bridges_brief_precise_width_dips_without_earning_confidence():
+  policy = LanePolicy()
+  data = perception(width=2.8)
+  step(policy, data, frames=10)
+  qualified = policy.arm_time
+  step(policy, perception(width=2.65), frames=3)
+  assert not policy.active and policy.blending
+  assert policy.arm_time == pytest.approx(qualified)
+  assert policy.width_time == pytest.approx(qualified)
+  step(policy, data, frames=5)
+  assert policy.active
+
+
+@pytest.mark.parametrize('bad', ['long_gap', 'uncertain', 'different_width', 'too_narrow', 'no_seed'])
+def test_width_margin_bridge_requires_recent_precise_qualification(bad):
+  policy = LanePolicy()
+  if bad != 'no_seed':
+    step(policy, perception(width=3.6 if bad == 'different_width' else 2.8), frames=10)
+  data = perception(width=2.55 if bad == 'too_narrow' else 2.65, std=.2 if bad == 'uncertain' else .05)
+  step(policy, data, frames=8 if bad == 'long_gap' else 1)
+  assert not policy.active and not policy.blending
+  assert policy.learned_width is None
