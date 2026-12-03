@@ -216,8 +216,11 @@ class LongitudinalPlanner:
     target.holding = self.stop_target.holding
     target.approaching = self.stop_target.approaching
     target.approachDistance = self.stop_target.approach_distance
-    target.horizonCandidate = self.stop_target.horizon.observation.distance >= 0.
-    target.horizonDistance = self.stop_target.horizon.observation.distance
-    target.horizonRemaining = self.stop_target.horizon.observation.remaining_time
+    target.horizonCandidate = self.stop_target.horizon.candidate.distance >= 0.
+    target.horizonStable = self.stop_target.horizon.observation.distance >= 0.
+    target.horizonDistance = self.stop_target.horizon.candidate.distance
+    target.horizonRemaining = self.stop_target.horizon.candidate.remaining_time
+    target.horizonStableTime = self.stop_target.horizon.stable_time
+    target.horizonSpread = self.stop_target.horizon.spread
 
     pm.send('longitudinalPlan', plan_send)

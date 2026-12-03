@@ -1,5 +1,6 @@
 """Recognize a converging model endpoint for immediate E2E approach assistance."""
 import math
+from collections import deque
 from dataclasses import dataclass
 
 from openpilot.selfdrive.controls.lib.model_intent import model_intent
@@ -11,6 +12,8 @@ MAX_TAIL_TRAVEL = 4.
 MAX_TAIL_SPEED = 2.5
 MAX_TAIL_SPEED_RATIO = .35
 MAX_STATIONARY_TRAVEL = .75
+CANDIDATE_TIME = .5
+CANDIDATE_SPREAD = 3.  # m in a travel-compensated frame
 
 
 @dataclass(frozen=True)
@@ -47,12 +50,39 @@ def horizon_stop(model, v_ego):
   return HorizonStop()
 
 
+def horizon_candidate(model, v_ego):
+  """Preview a converging endpoint; a finite horizon or slowing alone is insufficient."""
+  intent = model_intent(model, v_ego)
+  acceleration = getattr(getattr(model, 'action', None), 'desiredAcceleration', math.nan)
+  if not intent.valid or not intent.slowing or not math.isfinite(acceleration) or acceleration > -.2:
+    return HorizonStop()
+  times = ModelConstants.T_IDXS
+  speeds = [math.hypot(x, y) for x, y in zip(model.velocity.x, model.velocity.y, strict=True)]
+  arc = [0.]
+  for i in range(1, len(times)):
+    arc.append(arc[-1] + math.hypot(model.position.x[i] - model.position.x[i - 1],
+                                  model.position.y[i] - model.position.y[i - 1]))
+  # Reject a stop-then-launch and a moving tail, even if forward x flattens in a turn.
+  if speeds[-1] > min(3., .35 * speeds[0]) or not 0. < arc[-1] <= 150.:
+    return HorizonStop()
+  for i, t in enumerate(times):
+    if (times[-1] - t >= MIN_TAIL_TIME and arc[-1] - arc[i] <= 8. and
+        max(speeds[i:]) <= min(5., .55 * speeds[0]) and
+        speeds[-1] <= min(speeds[i:]) + .25 and
+        all(b <= a + .25 for a, b in zip(speeds[i:-1], speeds[i + 1:], strict=True))):
+      return HorizonStop(arc[-1], float(times[-1] - t))
+  return HorizonStop()
+
+
 class StopHorizon:
   def __init__(self):
     self.reset()
 
   def reset(self):
     self.observation = HorizonStop()
+    self.candidate = HorizonStop()
+    self.history = deque()
+    self.travel = self.speed = self.stable_time = self.spread = 0.
     self.timestamp = self.update_time = None
 
   def update(self, model, *, now, model_time, v_ego):
@@ -65,5 +95,25 @@ class StopHorizon:
     self.update_time = now
     if model_time == self.timestamp:
       return  # one shape calculation per new model frame
-    self.timestamp = model_time
-    self.observation = horizon_stop(model, max(0., v_ego))
+    speed = max(0., v_ego)
+    dt = model_time - self.timestamp if self.timestamp is not None else 0.
+    self.travel += .5 * (self.speed + speed) * dt
+    self.timestamp, self.speed = model_time, speed
+    strict = horizon_stop(model, speed)
+    self.candidate = strict if strict.distance >= 0. else horizon_candidate(model, speed)
+    self.observation = strict
+    if self.candidate.distance < 0.:
+      self.history.clear()
+      self.stable_time = self.spread = 0.
+      return
+    self.history.append((model_time, self.travel + self.candidate.distance))
+    while len(self.history) > 1 and model_time - self.history[1][0] >= CANDIDATE_TIME:
+      self.history.popleft()
+    self.spread = max(p for _, p in self.history) - min(p for _, p in self.history)
+    if self.spread > CANDIDATE_SPREAD:
+      self.history.clear()
+      self.history.append((model_time, self.travel + self.candidate.distance))
+      self.spread = 0.
+    self.stable_time = model_time - self.history[0][0]
+    if self.stable_time >= CANDIDATE_TIME - 1e-6:
+      self.observation = self.candidate

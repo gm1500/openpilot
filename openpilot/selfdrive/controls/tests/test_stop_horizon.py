@@ -187,3 +187,54 @@ class TestHorizonTarget(unittest.TestCase):
 
 if __name__ == '__main__':
   unittest.main()
+
+
+def early_model(distance=70., brake=-1.):
+  from types import SimpleNamespace
+  prediction = model(speed=12., brake=1.)
+  prediction.position.x = [p * distance / 70. for p in prediction.position.x]
+  prediction.action = SimpleNamespace(desiredAcceleration=brake)
+  return prediction
+
+
+def test_green_candidate_qualifies_across_fresh_travel_compensated_frames():
+  target = E2EStopTarget()
+  for i in range(11):
+    now = 100. + .05 * i
+    target.update(eligible=True, model=early_model(70. - .6 * i), now=now, model_time=now,
+                  v_ego=12., e2e_accel=-1., e2e_stop=False)
+    assert target.horizon.candidate.distance >= 0.
+    assert target.requested
+    assert target.active == (i == 10)
+    assert target.approaching == (i < 10)
+  assert abs(target.distance - 64.) < .01
+
+
+def test_repeated_candidate_frame_cannot_build_qualification():
+  horizon = StopHorizon()
+  for i in range(6):
+    horizon.update(early_model(), now=100. + i * .04, model_time=100., v_ego=12.)
+  assert horizon.candidate.distance >= 0.
+  assert horizon.stable_time == 0.
+  assert horizon.observation.distance < 0.
+
+
+def test_moving_endpoint_jumps_or_model_departure_do_not_commit():
+  horizon = StopHorizon()
+  for i in range(20):
+    now = 100. + i * .05
+    horizon.update(early_model(60. if i % 2 else 75.), now=now, model_time=now, v_ego=12.)
+    assert horizon.observation.distance < 0.
+  horizon.update(early_model(brake=.3), now=101., model_time=101., v_ego=12.)
+  assert horizon.candidate.distance < 0.
+  assert horizon.stable_time == 0.
+
+
+def test_early_candidate_rejects_a_launch_and_a_turn_with_flat_forward_velocity():
+  from openpilot.selfdrive.controls.lib.stop_horizon import horizon_candidate
+  p = early_model()
+  p.velocity.x[-2:] = [1., 2.]
+  assert horizon_candidate(p, 12.).distance < 0.
+  p = early_model()
+  p.velocity.y = [12.] * 33
+  assert horizon_candidate(p, 12.).distance < 0.

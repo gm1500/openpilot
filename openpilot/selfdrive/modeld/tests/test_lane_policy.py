@@ -58,24 +58,76 @@ def test_centered_lane_does_not_add_steering():
 
 
 @pytest.mark.parametrize('side', [3, 5])
-def test_missing_paint_discards_alignment_without_width_carryover(side):
+def test_learned_width_anchors_a_current_line_for_an_extended_gap(side):
   policy = LanePolicy()
   data = perception(.3)
-  step(policy, data, frames=300, lateral_active=True)
-  assert policy.active
+  step(policy, data, frames=100, lateral_active=True)
   data['lane_lines_prob'][0, side] = .2
-  e2e = .00025
-  assert step(policy, data, e2e_curvature=e2e) == e2e
-  assert not policy.active and not policy.blending
-  assert policy.correction == 0.
-  assert not hasattr(policy, 'width')
-  assert not hasattr(policy, 'road_edges')
-  # A newly visible line must earn a fresh confidence window.
-  data['lane_lines_prob'][0, side] = .99
-  step(policy, data, frames=round(ARM_TIME / DT) - 1)
-  assert not policy.active
+  for _ in range(600):
+    assert step(policy, data, lateral_active=True) > 0.
+    assert policy.active
+  assert policy.learned_width == pytest.approx(3.6)
+  assert (policy.left_source if side == 3 else policy.right_source) == 'learnedWidth'
+  # Follow the remaining painted line's fresh position instead of freezing the path.
+  data['lane_lines'][0, :, :, 0] -= .2
+  previous = policy.last_center_offset
   step(policy, data)
+  assert policy.last_center_offset == pytest.approx(previous - .2)
+  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .1
+  assert step(policy, data, e2e_curvature=.00025) == .00025
+  assert not policy.active and policy.learned_width is None
+
+
+@pytest.mark.parametrize('frames,std', [(40, .05), (100, .3)])
+def test_one_line_requires_a_precise_completed_width_learning_window(frames, std):
+  policy, data = LanePolicy(), perception(std=std)
+  step(policy, data, frames=frames)
+  data['lane_lines_prob'][0, 5] = .2
+  assert step(policy, data) == 0.
+  assert not policy.active
+
+
+@pytest.mark.parametrize('speed,frames', [(20., 1201), (40., 751)])
+def test_one_line_width_memory_expires_by_time_or_distance(speed, frames):
+  policy, data = LanePolicy(), perception()
+  step(policy, data, frames=100, v_ego=speed)
+  data['lane_lines_prob'][0, 5] = .2
+  step(policy, data, frames=frames, v_ego=speed)
+  assert not policy.active
+
+
+def test_brief_confidence_gaps_use_current_geometry_but_cannot_extend_themselves():
+  policy, data = LanePolicy(), perception()
+  step(policy, data, frames=100)
+  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .6
+  step(policy, data, frames=4)
   assert policy.active
+  step(policy, data, frames=4)
+  assert not policy.active
+
+
+@pytest.mark.parametrize('change', ['jump', 'uncertain', 'stale', 'blinker', 'lane_change', 'width'])
+def test_width_carry_rejects_identity_changes_stale_frames_and_contradictory_paint(change):
+  policy, data = LanePolicy(), perception()
+  step(policy, data, frames=100)
+  step(policy, data, frame_time=10.)
+  data['lane_lines_prob'][0, 5] = .2
+  kwargs = {}
+  if change == 'jump':
+    data['lane_lines'][0, 1, :, 0] += 1.
+  elif change == 'uncertain':
+    data['lane_lines_stds'][0, 1, :, 0] = .5
+  elif change == 'stale':
+    kwargs['frame_time'] = 10.3
+  elif change == 'blinker':
+    kwargs['blinkers_active'] = True
+  elif change == 'lane_change':
+    kwargs['lane_change_active'] = True
+  else:
+    data['lane_lines_prob'][0, 5] = .99
+    data['lane_lines'][0, 2, :, 0] += 3.
+  assert step(policy, data, **kwargs) == 0.
+  assert not policy.active and policy.learned_width is None
 
 
 def test_one_line_never_arms_even_with_visible_road_edges():
@@ -361,3 +413,33 @@ def test_hud_state_only_reports_live_paint_and_actual_engagement():
 @pytest.mark.parametrize('value,expected', [(None, True), (b'1', True), (b'0', False), (True, True), (False, False)])
 def test_default_and_explicit_enable(value, expected):
   assert is_enabled(value) is expected
+
+
+def test_arming_interpolates_a_short_probability_dip_without_earning_extra_confidence():
+  policy, data = LanePolicy(), perception()
+  step(policy, data, frames=14)
+  data['lane_lines_prob'][0, 3] = .90
+  step(policy, data, frames=3)
+  assert not policy.active and policy.blending
+  data['lane_lines_prob'][0, 3] = .99
+  step(policy, data)
+  assert policy.active
+
+
+def test_trusted_width_retains_small_live_narrowing_but_not_a_large_width_change():
+  policy, data = LanePolicy(), perception(width=2.8)
+  step(policy, data, frames=100)
+  narrow = perception(width=2.62, std=.11)
+  narrow['lane_lines_prob'][0, 5] = .90
+  step(policy, narrow, frames=20)
+  assert policy.active
+  assert policy.last_center_offset == pytest.approx(.25)
+  step(policy, perception(width=2.4))
+  assert not policy.active
+
+
+def test_repeated_frame_cannot_learn_width_or_arm_the_policy():
+  policy, data = LanePolicy(), perception()
+  for _ in range(100):
+    step(policy, data, frame_time=10.)
+  assert not policy.active and policy.width_time <= DT
