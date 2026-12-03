@@ -52,11 +52,15 @@ def healthy_sm():
   return sm
 
 
-def test_current_target_is_immediate_while_visibility_fades(marker):
+@pytest.mark.parametrize('distance', [12., 60., 120.])
+@pytest.mark.parametrize('trajectory_only', [False, True])
+def test_current_target_and_visibility_are_immediate(marker, distance, trajectory_only):
+  marker = replace(marker, position=(distance + 1.52, 0., 0.), distance=distance,
+                   label='E2E APPROACH' if trajectory_only else 'STOP TARGET', trajectory_only=trajectory_only)
   presentation, prediction = StopBarPresentation(), road()
   advance(presentation, marker, prediction, 100.)
   assert presentation.marker is marker
-  assert 0. < presentation.opacity < 1.
+  assert presentation.opacity == 1.
 
   closer = replace(marker, position=(13.52, 0., 0.), distance=12., label='BRAKE HOLD')
   advance(presentation, closer, prediction, 100.05)
@@ -64,8 +68,9 @@ def test_current_target_is_immediate_while_visibility_fades(marker):
   assert presentation.marker.position == (13.52, 0., 0.)
   assert presentation.marker.distance == 12.
   assert presentation.marker.label == 'BRAKE HOLD'
-  assert marker.position == (31.52, 0., 0.)
-  assert marker.distance == 30.
+  assert presentation.opacity == 1.
+  assert marker.position == (distance + 1.52, 0., 0.)
+  assert marker.distance == distance
 
 
 def test_edges_ease_without_easing_target(marker):

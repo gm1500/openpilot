@@ -126,7 +126,9 @@ class StopBarPresentation:
         self._edge_initialized = True
       else:
         self.edges += dt / (EDGE_RC + dt) * (target_edges - self.edges)
-      self._fade += dt / (FADE_RC + dt) * (1. - self._fade)
+      # Show a fresh candidate/target immediately, including after withdrawal.
+      # Fade only when an ordinary confirmed target disappears.
+      self._fade = 1.
     elif (allow_fade_out and not discontinuity and self.marker is not None and
           not self.marker.trajectory_only and not self.marker.held):
       self._fade *= 1. - dt / (FADE_RC + dt)
