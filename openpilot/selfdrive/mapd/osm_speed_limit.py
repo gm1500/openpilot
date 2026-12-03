@@ -18,6 +18,9 @@ from openpilot.selfdrive.mapd.zone_time import ZoneClock
 from openpilot.selfdrive.mapd.municipal_zones import fetch_zones, zone_limit, ZONE_TTL, ZONE_RADIUS
 
 OVERPASS_URL = "https://overpass-api.de/api/interpreter"
+# The operator documents direct hosts as a workaround for a broken pool member:
+# https://dev.overpass-api.de/overpass-doc/en/preface/commons.html
+OVERPASS_ENDPOINTS = (OVERPASS_URL, "https://gall.openstreetmap.de/api/interpreter", "https://lambert.openstreetmap.de/api/interpreter")
 QUERY_RADIUS = 1500.0  # metres; prefetch again after travelling 700 m
 QUERY_INTERVAL = 30.0
 MAX_RETRY_INTERVAL = 60.0
@@ -735,13 +738,13 @@ class RoadTracker:
     return result
 
 
-def fetch_roads(fix: GpsFix) -> tuple[Road, ...]:
+def fetch_roads(fix: GpsFix, *, endpoint: str = OVERPASS_URL) -> tuple[Road, ...]:
   query = f'[out:json][timeout:30][maxsize:16777216];way(around:{QUERY_RADIUS:.0f},{fix.latitude:.6f},{fix.longitude:.6f})'
   query += f'["highway"~"^({"|".join(ROAD_TYPES)})$"]->.roads;.roads out body geom;'
   started = time.monotonic()
   deadline = started + OVERPASS_RESPONSE_DEADLINE
   # One request at a time, bounded response size, no identifiers or route history.
-  with requests.post(OVERPASS_URL, data={"data": query}, timeout=(5., OVERPASS_READ_TIMEOUT), stream=True,
+  with requests.post(endpoint, data={"data": query}, timeout=(5., OVERPASS_READ_TIMEOUT), stream=True,
                      headers={"User-Agent": "boat-anchor-speed-limit/1.0 (https://github.com/gm1500/openpilot)"}) as response:
     headers_at = time.monotonic()
     response.raise_for_status()
@@ -753,7 +756,7 @@ def fetch_roads(fix: GpsFix) -> tuple[Road, ...]:
       if len(body) > MAX_RESPONSE_BYTES:
         raise ValueError("OSM response too large")
   from openpilot.common.swaglog import cloudlog
-  cloudlog.event('mapd.road_response', endpoint=OVERPASS_URL, bytes=len(body),
+  cloudlog.event('mapd.road_response', endpoint=endpoint, bytes=len(body),
                  header_wait=round(headers_at - started, 2), body_time=round(time.monotonic() - headers_at, 2))
   data = json.loads(body)
   if not isinstance(data, dict) or "remark" in data or not isinstance(data.get("elements"), list):
@@ -979,6 +982,7 @@ class OSMSpeedLimit:
     last_query = last_zone_query = -math.inf
     query_failed = zone_failed = False
     road_retry_not_before = zone_retry_not_before = 0.
+    endpoint_index = 0
     while True:
       now = time.monotonic()
       with self._lock:
@@ -998,18 +1002,24 @@ class OSMSpeedLimit:
         distance = math.hypot(*offset_metres(fix.latitude, fix.longitude, centre)) if centre is not None else math.inf
         if now >= next_query and (distance >= 700 or now - fetched_at >= CACHE_TTL):
           query_started = time.monotonic()
-          cloudlog.event('mapd.road_request', endpoint=OVERPASS_URL, network=self._network_type)
+          endpoint = OVERPASS_ENDPOINTS[endpoint_index]
+          cloudlog.event('mapd.road_request', endpoint=endpoint, network=self._network_type)
           try:
             with map_download_priority():
-              roads = fetch_roads(fix)
+              roads = fetch_roads(fix, endpoint=endpoint)
           except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError) as error:
             # Keep the previous bounded cache; log no coordinates or response bodies.
             failed_at = time.monotonic()
             road_retry_not_before = failed_at + retry_after_seconds(error)
             next_query = max(road_retry_not_before, failed_at + retry_interval)
             status = getattr(getattr(error, 'response', None), 'status_code', None)
-            cloudlog.event('mapd.road_request_failed', endpoint=OVERPASS_URL, error=type(error).__name__,
+            cloudlog.event('mapd.road_request_failed', endpoint=endpoint, error=type(error).__name__,
                            status_code=status, duration=round(failed_at - query_started, 2), retry_in=round(next_query - failed_at, 2))
+            # Change host only for the next scheduled attempt. Keep one bounded
+            # request per cycle, the existing backoff and any Retry-After, and
+            # never route around rate limits, access errors or invalid data.
+            if isinstance(error, requests.Timeout) or status in (502, 503, 504):
+              endpoint_index = (endpoint_index + 1) % len(OVERPASS_ENDPOINTS)
             query_failed = True
             retry_interval = min(MAX_RETRY_INTERVAL, retry_interval * 2)
           else:
@@ -1021,7 +1031,7 @@ class OSMSpeedLimit:
             # A slow response already used the refresh interval. If the car
             # has moved 700 m, fetch at its new position without another 30 s wait.
             next_query = max(fetched_at, query_started + QUERY_INTERVAL)
-            cloudlog.event('mapd.roads_fetched', endpoint=OVERPASS_URL, roads=len(roads), duration=round(fetched_at - query_started, 2))
+            cloudlog.event('mapd.roads_fetched', endpoint=endpoint, roads=len(roads), duration=round(fetched_at - query_started, 2))
           last_query = time.monotonic()
         # Road I/O may take tens of seconds. Use a fresh fix for municipal data.
         with self._lock:
