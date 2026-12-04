@@ -3,7 +3,7 @@ from types import SimpleNamespace as NS
 from openpilot.selfdrive.ui.onroad import cameraview as camera
 
 
-def test_engagement_cancels_a_pending_wide_stream_before_any_frame_arrives():
+def test_reversed_request_cancels_a_pending_wide_stream_before_any_frame_arrives():
   """Reversing the request must not briefly show an outdated wide frame."""
   view = camera.CameraView.__new__(camera.CameraView)
   narrow = camera.VisionStreamType.VISION_STREAM_NARROW_ROAD
