@@ -24,7 +24,7 @@ def perception(offset=0.25, width=3.6, probability=.99, curvature=0., horizon=10
   probs = np.zeros((1, 8))
   probs[0, 3] = probs[0, 5] = probability
   return {'lane_lines': lanes, 'lane_lines_stds': np.full_like(lanes, std),
-          'lane_lines_prob': probs, 'plan': plan, 'desire_state': np.zeros((1, 8))}
+          'lane_lines_prob': probs, 'plan': plan, 'plan_stds': np.full_like(plan, .1), 'desire_state': np.zeros((1, 8))}
 
 
 def step(policy, data, frames=1, **kwargs):
