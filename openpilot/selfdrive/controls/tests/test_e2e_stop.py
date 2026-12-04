@@ -2,7 +2,7 @@ import math
 import unittest
 from types import SimpleNamespace as NS
 
-from openpilot.selfdrive.controls.lib.e2e_stop import E2EStopTarget
+from openpilot.selfdrive.controls.lib.e2e_stop import E2EStopTarget, RELOCATE_RATE
 from openpilot.selfdrive.modeld.constants import ModelConstants
 
 
@@ -23,6 +23,12 @@ def slow_pass_model(distance=8., acceleration=-1.):
   return NS(velocity=NS(x=velocities, y=[0.] * len(times)),
             position=NS(x=[p * distance / 8. for p in positions], y=[0.] * len(times)),
             action=NS(desiredAcceleration=acceleration))
+
+
+def stop_at(distance):
+  prediction = model(speed=8., brake=2.)
+  prediction.position.x = [x * distance / 16. for x in prediction.position.x]
+  return prediction
 
 
 class TestE2EStopTarget(unittest.TestCase):
@@ -152,13 +158,89 @@ class TestE2EStopTarget(unittest.TestCase):
     for prediction in (model(), model(brake=0.), noisy):
       self.assertFalse(self.step(model=prediction).requested)
 
-  def test_target_advances_by_measured_travel_and_cannot_recede(self):
-    self.step()
-    distance = self.target.distance
-    for _ in range(20):
-      t = self.step()  # model erroneously keeps placing the stop 16 m ahead
-      self.assertAlmostEqual(t.distance, distance - .4)
-      distance = t.distance
+  def test_target_does_not_follow_a_constant_ego_relative_endpoint(self):
+    for speed in (2., 4., 8., 15.):
+      with self.subTest(speed=speed):
+        self.target.reset()
+        distance = self.step(model=stop_at(50.), v_ego=speed).distance
+        for _ in range(60):
+          # A finite horizon that follows ego is not a new road-fixed stop.
+          t = self.step(model=stop_at(50.), v_ego=speed)
+          self.assertAlmostEqual(t.distance, max(0., distance - speed * .05))
+          distance = t.distance
+
+  def test_sustained_later_stop_relocates_with_a_bounded_rate(self):
+    initial = self.step(model=stop_at(40.)).distance
+    for i in range(1, 61):
+      before = self.target.distance
+      observed = 55. - 8. * i * .05
+      t = self.step(model=stop_at(observed))
+      self.assertLessEqual(t.distance - (before - .4), RELOCATE_RATE * .05 + 1e-6)
+      if i <= 10:
+        self.assertAlmostEqual(t.distance, initial - .4 * i)
+    # It reaches the revised location rather than stopping at the 3 m trigger.
+    self.assertAlmostEqual(t.distance, observed, delta=.25)
+
+  def test_single_farther_prediction_cannot_relocate_target(self):
+    initial = self.step(model=stop_at(40.)).distance
+    for i in range(1, 31):
+      observed = (55. if i == 15 else 40.) - .4 * i
+      t = self.step(model=stop_at(observed))
+      self.assertAlmostEqual(t.distance, initial - .4 * i)
+
+  def test_forward_relocation_stops_on_explicit_hold_or_low_speed(self):
+    for override in ({'e2e_stop': True}, {'v_ego': 0.}, {'v_ego': 1.}):
+      with self.subTest(override=override):
+        self.target.reset()
+        self.step(model=stop_at(40.))
+        for i in range(1, 17):
+          self.step(model=stop_at(55. - .4 * i))
+        self.assertTrue(self.target.relocating)
+        before = self.target.distance
+        for i in range(10):
+          t = self.step(model=stop_at(50. - .05 * i), **override)
+          self.assertLessEqual(t.distance, before)
+          self.assertFalse(t.relocating)
+          before = t.distance
+
+  def test_repeated_frame_does_not_continue_forward_relocation(self):
+    self.step(model=stop_at(40.))
+    for i in range(1, 17):
+      prediction = stop_at(55. - .4 * i)
+      self.step(model=prediction)
+    self.assertTrue(self.target.relocating)
+    stamp = self.target.timestamp
+    for _ in range(4):
+      before = self.target.distance
+      t = self.step(model=prediction, model_time=stamp)
+      self.assertAlmostEqual(t.distance, before - .4)
+
+  def test_unstable_position_pauses_relocation_until_fresh_confirmation(self):
+    self.step(model=stop_at(40.))
+    for i in range(1, 17):
+      self.step(model=stop_at(55. - .4 * i))
+    self.assertTrue(self.target.relocating)
+    before = self.target.distance
+    self.step(model=stop_at(100.))
+    self.assertAlmostEqual(self.target.distance, before - .4)
+    for i in range(18, 28):
+      before = self.target.distance
+      t = self.step(model=stop_at(55. - .4 * i))
+      self.assertLessEqual(t.distance, before - .4 + 1e-6)
+    for i in range(28, 41):
+      self.step(model=stop_at(55. - .4 * i))
+    self.assertGreater(self.target.distance, before - .4 * 14)
+
+  def test_relocation_cannot_move_a_stop_beyond_a_real_lead(self):
+    for lead in ({'lead_distance': 50.}, {'lead_stop_distance': 50.}):
+      with self.subTest(lead=lead):
+        self.target.reset()
+        self.assertTrue(self.step(model=stop_at(40.), **lead).active)
+        for i in range(1, 21):
+          t = self.step(model=stop_at(60. - .4 * i), **lead)
+          self.assertFalse(t.active)
+          self.assertFalse(t.relocating)
+          self.assertEqual(len(t.observations), 0)
 
   def test_nearer_updates_are_filtered_and_timestamp_age_is_compensated(self):
     self.step()

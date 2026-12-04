@@ -80,7 +80,7 @@ def test_outage_retries_cap_at_one_minute_and_keep_previous_cache(worker, monkey
   service._cache = previous_cache
   calls = []
 
-  def fetch(_):
+  def fetch(_, **_kwargs):
     calls.append(clock[0])
     raise requests.ReadTimeout()
 
@@ -102,7 +102,7 @@ def test_wifi_to_cellular_handoff_retries_after_five_seconds(worker, monkeypatch
   calls = []
   service.update_network('wifi')
 
-  def fetch(_):
+  def fetch(_, **_kwargs):
     calls.append(clock[0])
     raise requests.ReadTimeout()
 
@@ -127,7 +127,7 @@ def test_flapping_connections_bound_retries_and_honor_server_cooldown(worker, mo
   calls = []
   monkeypatch.setattr(osm, 'fetch_roads', Mock(return_value=()))
 
-  def fetch(_):
+  def fetch(_, **_kwargs):
     calls.append(clock[0])
     raise http_error(503, server_delay)
 
@@ -149,7 +149,7 @@ def test_slow_download_refreshes_at_current_position_without_extra_wait(worker, 
   calls = []
   roads = (osm.Road(((-.001, 0.), (.02, 0.)), {'highway': 'primary', 'maxspeed': '70'}),)
 
-  def fetch(fix):
+  def fetch(fix, **_kwargs):
     from openpilot.common.upload_priority import map_download_active
     assert map_download_active()
     calls.append((clock[0], fix))
@@ -176,7 +176,7 @@ def test_slow_download_refreshes_at_current_position_without_extra_wait(worker, 
 def test_gps_loss_after_slow_fetch_does_not_query_municipal_data_at_old_position(worker, monkeypatch):
   service, clock, _ = worker
 
-  def fetch(_):
+  def fetch(_, **_kwargs):
     clock[0] += 45
     raise requests.ReadTimeout()
 
@@ -208,3 +208,108 @@ def test_retry_after_http_date_and_bad_headers(monkeypatch):
   assert osm.retry_after_seconds(http_error(429, 'Thu, 01 Jan 1970 00:02:00 GMT')) == 120.
   for value in (None, 'invalid', '-1', 'NaN', 'inf'):
     assert osm.retry_after_seconds(http_error(503, value)) == 0.
+
+
+@pytest.mark.parametrize('failure,duration', [(http_error(502), 1.), (requests.ReadTimeout(), 45.)])
+def test_failed_host_uses_alternate_only_after_backoff_and_keeps_working_host(worker, monkeypatch, failure, duration):
+  service, clock, cloudlog = worker
+  previous_cache = ((), replace(service._fix, latitude=1.), 90.)
+  service._cache = previous_cache
+  element = {'type': 'way', 'id': 123, 'nodes': [456, 789],
+             'tags': {'highway': 'primary', 'maxspeed': '70'},
+             'geometry': [{'lat': -.001, 'lon': 0.}, {'lat': .1, 'lon': 0.}]}
+  calls = []
+
+  def post(url, **kwargs):
+    calls.append((clock[0], url))
+    assert kwargs['timeout'] == (5., osm.OVERPASS_READ_TIMEOUT)
+    assert kwargs['stream']
+    assert 'way(around:1500,' in kwargs['data']['data']
+    if len(calls) == 1:
+      clock[0] += duration
+      raise failure
+    response = Mock()
+    response.iter_content.return_value = [json.dumps({'elements': [element]}).encode()]
+    return nullcontext(response)
+
+  def wait(_):
+    if len(calls) == 3:
+      raise StopWorker
+    if len(calls) == 1:
+      assert service._cache is previous_cache
+    clock[0] += 1.
+    service._fix = replace(service._fix, timestamp=clock[0], latitude=.009 if len(calls) >= 2 else 0.)
+
+  monkeypatch.setattr(osm.requests, 'post', post)
+  monkeypatch.setattr(service._wake, 'wait', wait)
+  run(service)
+  assert calls == [(100., osm.OVERPASS_ENDPOINTS[0]),
+                   (130. + duration, osm.OVERPASS_ENDPOINTS[1]),
+                   (160. + duration, osm.OVERPASS_ENDPOINTS[1])]
+  assert service.update(service._fix, clock[0])[1] == pytest.approx(70 / 3.6)
+  assert any(c.args[0] == 'mapd.roads_fetched' and c.kwargs['endpoint'] == osm.OVERPASS_ENDPOINTS[1]
+             for c in cloudlog.event.call_args_list)
+
+
+@pytest.mark.parametrize('failure,change_host', [
+  (http_error(502, '120'), True), (http_error(503, '120'), True), (http_error(504, '120'), True),
+  (http_error(429, '120'), False), (http_error(403, '120'), False), (http_error(400, '120'), False),
+  (ValueError('Incomplete OSM response'), False),
+])
+def test_failover_honors_cooldown_and_does_not_bypass_access_or_data_errors(worker, monkeypatch, failure, change_host):
+  service, clock, _ = worker
+  calls = []
+
+  def fetch(_, *, endpoint):
+    calls.append((clock[0], endpoint))
+    raise failure
+
+  def wait(_):
+    if len(calls) == 2:
+      raise StopWorker
+    clock[0] += 1.
+    service._fix = replace(service._fix, timestamp=clock[0])
+    service.update_network('wifi' if int(clock[0]) % 2 else 'cell4G')
+
+  monkeypatch.setattr(osm, 'fetch_roads', fetch)
+  monkeypatch.setattr(service._wake, 'wait', wait)
+  run(service)
+  retry = 220. if isinstance(failure, requests.HTTPError) else 105.
+  assert calls == [(100., osm.OVERPASS_ENDPOINTS[0]), (retry, osm.OVERPASS_ENDPOINTS[int(change_host)])]
+
+
+def test_unavailable_hosts_rotate_with_existing_backoff_and_fresh_positions(worker, monkeypatch):
+  service, clock, _ = worker
+  calls = []
+
+  def fetch(fix, *, endpoint):
+    calls.append((clock[0], endpoint, fix.timestamp))
+    raise http_error(502)
+
+  def wait(_):
+    if clock[0] >= 250:
+      raise StopWorker
+    clock[0] += 1.
+    service._fix = replace(service._fix, timestamp=clock[0])
+
+  monkeypatch.setattr(osm, 'fetch_roads', fetch)
+  monkeypatch.setattr(service._wake, 'wait', wait)
+  run(service)
+  assert calls == [(t, osm.OVERPASS_ENDPOINTS[i % len(osm.OVERPASS_ENDPOINTS)], t)
+                   for i, t in enumerate((100., 130., 190., 250.))]
+
+
+def test_gps_loss_prevents_scheduled_alternate_request(worker, monkeypatch):
+  service, clock, _ = worker
+  fetch = Mock(side_effect=requests.ReadTimeout())
+
+  def wait(_):
+    if clock[0] >= 160:
+      raise StopWorker
+    clock[0] += 1.
+
+  monkeypatch.setattr(osm, 'fetch_roads', fetch)
+  monkeypatch.setattr(service._wake, 'wait', wait)
+  run(service)
+  fetch.assert_called_once_with(service._fix, endpoint=osm.OVERPASS_ENDPOINTS[0])
+  assert service.update(service._fix, clock[0]) is None

@@ -890,7 +890,7 @@ class TestOSMSpeedLimit(unittest.TestCase):
       results = []
       steps = iter((101., 129., 131., 161., 191., 400., 701., 702.))
 
-      def fetch(fix, calls=calls, clock=clock, fail=fail):
+      def fetch(fix, calls=calls, clock=clock, fail=fail, **_kwargs):
         from openpilot.common.upload_priority import map_download_active
         self.assertTrue(map_download_active())
         calls.append(clock[0])
