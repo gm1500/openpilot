@@ -16,9 +16,11 @@ Changed driving-bus history, stale evidence or a bus fault discards this
 allowance permanently for the host instance. This establishes preexisting
 history, not its original cause.
 The first parked ELM-to-GM handoff may briefly retain a declining CAN2 receive
-error counter. Preserve the prior history for at most one second while it
-recovers, but do not qualify steering until the counter is zero and the normal
-two-second clean observation completes.
+error counter or invalid RX checks awaiting Panda's next 1 Hz safety tick.
+Preserve the prior history for at most one second of receive-error recovery or
+one safety tick plus a fresh telemetry interval for RX-check warmup. Do not
+qualify steering until both are clear and the normal two-second clean
+observation completes.
 Loss of this health qualification requires explicit driver rearming; the
 transient steering/traction recovery path never overrides it.
 """
@@ -32,6 +34,7 @@ from openpilot.selfdrive.selfdrived.always_on_lateral import lateral_safety_supp
 QUALIFY_SECONDS = 2.
 MAX_SAMPLE_GAP = .3
 HANDOFF_RECOVERY_SECONDS = 1.  # bounded startup handoff, never an onroad recovery window
+RX_CHECK_WARMUP_SECONDS = 1. + MAX_SAMPLE_GAP  # 1 Hz safety tick, then its next fresh Panda sample
 CAN_INTERRUPT_RATE = 16000  # matching Panda's stm32h7_config.h
 GM_AOL_PARAM = int(GMSafetyFlags.HW_CAM | GMSafetyFlags.HW_CAM_LONG |
                    GMSafetyFlags.SILVERADO_TORQUE | GMSafetyFlags.LATERAL_ONLY)
@@ -46,8 +49,8 @@ NO_ERROR = (log.PandaState.PandaCanState.LecErrorCode.noError,
             log.PandaState.PandaCanState.LecErrorCode.noChange)
 
 
-def _integrity_clear(ps):
-  return not (ps.safetyRxChecksInvalid or ps.heartbeatLost or ps.nmiReset or ps.hardfaultReset or
+def _integrity_clear(ps, *, allow_rx_check_warmup=False):
+  return not ((ps.safetyRxChecksInvalid and not allow_rx_check_warmup) or ps.heartbeatLost or ps.nmiReset or ps.hardfaultReset or
               ps.faultStatus == log.PandaState.FaultStatus.faultPerm)
 
 
@@ -99,6 +102,7 @@ class LateralPandaHealth:
     self._handoff_recovery_since = None
     self._handoff_recovery_sample = None
     self._handoff_receive_errors = 0
+    self._handoff_rx_checks_invalid = False
     self._reset()
 
   def _observe_startup(self, pandas, sample_time, parked):
@@ -126,25 +130,33 @@ class LateralPandaHealth:
       return
 
     receive_errors = ps.canState2.receiveErrorCnt
-    if not elm and not self._seen_gm and receive_errors and self._parked_in_elm and parked:
+    if (not elm and not self._seen_gm and (receive_errors or ps.safetyRxChecksInvalid) and
+        self._parked_in_elm and parked):
       self._handoff_recovery_since = self._handoff_recovery_sample = sample_time
       self._handoff_receive_errors = receive_errors
+      self._handoff_rx_checks_invalid = ps.safetyRxChecksInvalid
     recovering = self._handoff_recovery_since is not None
     if recovering:
       distinct = sample_time != self._handoff_recovery_sample
-      if (elm or not parked or sample_time - self._handoff_recovery_since > HANDOFF_RECOVERY_SECONDS or
+      elapsed = sample_time - self._handoff_recovery_since
+      deadline = RX_CHECK_WARMUP_SECONDS if self._handoff_rx_checks_invalid else HANDOFF_RECOVERY_SECONDS
+      if (elm or not parked or elapsed > deadline or
+          (elapsed > HANDOFF_RECOVERY_SECONDS and (receive_errors or self._handoff_receive_errors)) or
           (sample_time != self._startup_time and not (rx[0] > self._startup_rx[0] and rx[1] > self._startup_rx[1])) or
           (distinct and receive_errors and receive_errors >= self._handoff_receive_errors) or
-          (not distinct and receive_errors != self._handoff_receive_errors)):
+          (not distinct and (receive_errors != self._handoff_receive_errors or
+                             ps.safetyRxChecksInvalid != self._handoff_rx_checks_invalid)) or
+          (ps.safetyRxChecksInvalid and not self._handoff_rx_checks_invalid)):
         self._startup_history = None
         return
       self._handoff_recovery_sample = sample_time
       self._handoff_receive_errors = receive_errors
-      if not receive_errors:
+      self._handoff_rx_checks_invalid = ps.safetyRxChecksInvalid
+      if not receive_errors and not ps.safetyRxChecksInvalid:
         self._handoff_recovery_since = None
 
     if (not _diagnostic_fault_only(ps) or ps.harnessStatus.raw != self._startup_harness or
-        not (ps.ignitionCan or ps.ignitionLine) or not _integrity_clear(ps) or
+        not (ps.ignitionCan or ps.ignitionLine) or not _integrity_clear(ps, allow_rx_check_warmup=recovering) or
         (elm and (self._seen_gm or ps.safetyParam != 1)) or
         (not elm and (ps.safetyModel != car.CarParams.SafetyModel.gm or ps.safetyParam != GM_AOL_PARAM)) or
         not _driving_bus_clean(ps.canState0, history=self._startup_history[0]) or
