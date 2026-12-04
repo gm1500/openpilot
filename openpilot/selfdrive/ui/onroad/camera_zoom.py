@@ -7,16 +7,12 @@ ROAD_CAM_MIN_SPEED = 10.0  # m/s (36 km/h)
 CAMERA_INPUT_GRACE = 1.0  # preserve an existing request through brief input gaps
 
 
-def camera_inputs_valid(sm, started_frame: int, now: float) -> bool | None:
-  """Fresh current-drive inputs in any mode; None means temporarily unknown."""
-  if any(sm.recv_frame[service] < started_frame for service in ('selfdriveState', 'carState')):
-    return None  # never start a request with messages from the previous drive
-  for service in ('selfdriveState', 'carState'):
-    if (not sm.valid[service] or
-        not 0 <= now - sm.recv_time[service] <= .3 or
-        not 0 <= now - sm.logMonoTime[service] * 1e-9 <= .3):
-      return None
-  return bool(sm['selfdriveState'].enabled)
+def camera_inputs_valid(sm, started_frame: int, now: float) -> bool:
+  """The camera follows fresh current-drive speed, independently of engagement."""
+  service = 'carState'
+  return (sm.recv_frame[service] >= started_frame and sm.valid[service] and
+          0 <= now - sm.recv_time[service] <= .3 and
+          0 <= now - sm.logMonoTime[service] * 1e-9 <= .3)
 
 
 class CameraZoom:
@@ -30,14 +26,11 @@ class CameraZoom:
     self._was_wide = False
     self._last_valid_request: float | None = None
 
-  def request(self, enabled: bool | None, speed: float, wide_available: bool, now: float):
+  def request(self, inputs_valid: bool, speed: float, wide_available: bool, now: float):
     if not wide_available:
       self._last_valid_request = None
       self.wide_requested = False
-    elif enabled is True:
-      self._last_valid_request = now
-      self.wide_requested = False  # engaged always uses the narrow field of view
-    elif enabled is None or not math.isfinite(speed):
+    elif not inputs_valid or not math.isfinite(speed):
       # Invalid data must not start a transition, or erase the hysteresis latch
       # after one missed update. Prolonged loss still returns to narrow.
       if self._last_valid_request is None or not 0 <= now - self._last_valid_request <= CAMERA_INPUT_GRACE:
