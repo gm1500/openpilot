@@ -6,7 +6,7 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.cellular_manager import CellularManager
-from openpilot.system.ui.lib.wifi_manager import WifiManager, Network, MeteredType
+from openpilot.system.ui.lib.wifi_manager import WifiManager, Network, MeteredType, ConnectStatus
 from openpilot.system.ui.widgets.scroller import NavScroller
 
 
@@ -20,6 +20,7 @@ class NetworkLayoutMici(NavScroller):
 
     self._wifi_manager.add_callbacks(
       networks_updated=self._on_network_updated,
+      state_changed=self._on_state_changed,
     )
 
     # ******** Tethering ********
@@ -106,6 +107,7 @@ class NetworkLayoutMici(NavScroller):
       self._cellular_metered_btn,
       # */
     ])
+    self._on_state_changed()
 
   def _update_state(self):
     super()._update_state()
@@ -145,11 +147,14 @@ class NetworkLayoutMici(NavScroller):
     gui_app.push_widget(dlg)
 
   def _on_network_updated(self, networks: list[Network]):
+    self._on_state_changed()
+
+  def _on_state_changed(self):
     # Update tethering state
     tethering_active = self._wifi_manager.is_tethering_active()
-    # TODO: use real signals (like activated/settings changed, etc.) to speed up re-enabling buttons
-    self._tethering_toggle_btn.set_enabled(True)
-    self._tethering_password_btn.set_enabled(True)
+    ready = self._wifi_manager.wifi_state.status != ConnectStatus.CONNECTING
+    self._tethering_toggle_btn.set_enabled(ready)
+    self._tethering_password_btn.set_enabled(ready)
     self._network_metered_btn.set_enabled(lambda: not tethering_active and bool(self._wifi_manager.ipv4_address))
     self._tethering_toggle_btn.set_checked(tethering_active)
 

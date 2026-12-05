@@ -6,7 +6,7 @@ import raylib_nb as rl
 from openpilot.system.ui.lib.application import gui_app, TextAlignment
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.scroll_panel import GuiScrollPanel
-from openpilot.system.ui.lib.wifi_manager import WifiManager, SecurityType, Network, MeteredType, normalize_ssid
+from openpilot.system.ui.lib.wifi_manager import WifiManager, SecurityType, Network, MeteredType, ConnectStatus, normalize_ssid
 from openpilot.system.ui.widgets import DialogResult, Widget
 from openpilot.system.ui.widgets.button import ButtonStyle, Button
 from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
@@ -101,7 +101,7 @@ class AdvancedNetworkSettings(Widget):
     from openpilot.selfdrive.ui.lib.prime_state import PrimeType
     super().__init__()
     self._wifi_manager = wifi_manager
-    self._wifi_manager.add_callbacks(networks_updated=self._on_network_updated)
+    self._wifi_manager.add_callbacks(networks_updated=self._on_network_updated, state_changed=self._on_state_changed)
     self._params = Params()
     self._prime_state = ui_state.prime_state
     self._cell_prime_types = (PrimeType.NONE, PrimeType.LITE)
@@ -109,8 +109,8 @@ class AdvancedNetworkSettings(Widget):
     self._keyboard = Keyboard(max_text_size=MAX_PASSWORD_LENGTH, min_text_size=MIN_PASSWORD_LENGTH, show_password_toggle=True)
 
     # Tethering
-    self._tethering_action = ToggleAction(initial_state=False)
-    tethering_btn = ListItem(lambda: tr("Enable Tethering"), action_item=self._tethering_action, callback=self._toggle_tethering)
+    self._tethering_action = ToggleAction(initial_state=False, callback=self._toggle_tethering)
+    tethering_btn = ListItem(lambda: tr("Enable Tethering"), action_item=self._tethering_action)
     self._auto_tethering_action = ToggleAction(initial_state=self._params.get_bool("AutoTethering"), callback=self._toggle_auto_tethering)
     auto_tethering_btn = ListItem(lambda: tr("Automatic Tethering"),
                                   description=lambda: tr("Turn tethering on while driving and off when parked, then scan and reconnect to saved Wi-Fi."),
@@ -154,11 +154,16 @@ class AdvancedNetworkSettings(Widget):
     ]
 
     self._scroller = Scroller(items, line_separator=True, spacing=0)
+    self._on_state_changed()
 
   def _on_network_updated(self, networks: list[Network]):
-    self._tethering_action.set_enabled(True)
+    self._on_state_changed()
+
+  def _on_state_changed(self):
+    ready = self._wifi_manager.wifi_state.status != ConnectStatus.CONNECTING
+    self._tethering_action.set_enabled(ready)
     self._tethering_action.set_state(self._wifi_manager.is_tethering_active())
-    self._tethering_password_action.set_enabled(True)
+    self._tethering_password_action.set_enabled(ready)
 
     if self._wifi_manager.is_tethering_active() or self._wifi_manager.ipv4_address == "":
       self._wifi_metered_action.set_enabled(False)
@@ -168,8 +173,7 @@ class AdvancedNetworkSettings(Widget):
       self._wifi_metered_action.set_enabled(True)
       self._wifi_metered_action.selected_button = int(metered) if metered in (MeteredType.UNKNOWN, MeteredType.YES, MeteredType.NO) else 0
 
-  def _toggle_tethering(self):
-    checked = self._tethering_action.get_state()
+  def _toggle_tethering(self, checked: bool):
     self._tethering_action.set_enabled(False)
     if checked:
       self._wifi_metered_action.set_enabled(False)
