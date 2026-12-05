@@ -111,10 +111,10 @@ class AdvancedNetworkSettings(Widget):
     # Tethering
     self._tethering_action = ToggleAction(initial_state=False)
     tethering_btn = ListItem(lambda: tr("Enable Tethering"), action_item=self._tethering_action, callback=self._toggle_tethering)
-    self._auto_tethering_action = ToggleAction(initial_state=self._params.get_bool("AutoTethering"))
+    self._auto_tethering_action = ToggleAction(initial_state=self._params.get_bool("AutoTethering"), callback=self._toggle_auto_tethering)
     auto_tethering_btn = ListItem(lambda: tr("Automatic Tethering"),
                                   description=lambda: tr("Turn tethering on while driving and off when parked, then scan and reconnect to saved Wi-Fi."),
-                                  action_item=self._auto_tethering_action, callback=self._toggle_auto_tethering)
+                                  action_item=self._auto_tethering_action)
 
     # Edit tethering password
     self._tethering_password_action = ButtonAction(lambda: tr("EDIT"))
@@ -178,8 +178,9 @@ class AdvancedNetworkSettings(Widget):
   def _toggle_roaming(self):
     self._params.put_bool("GsmRoaming", self._roaming_action.get_state(), block=True)
 
-  def _toggle_auto_tethering(self):
-    self._params.put_bool("AutoTethering", self._auto_tethering_action.get_state(), block=True)
+  def _toggle_auto_tethering(self, checked: bool):
+    # Save at touch release, before the next frame refreshes the toggle from Params.
+    self._params.put_bool("AutoTethering", checked, block=True)
 
   def _edit_apn(self):
     def update_apn(result: DialogResult):
