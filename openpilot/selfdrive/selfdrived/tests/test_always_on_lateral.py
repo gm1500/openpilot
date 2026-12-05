@@ -8,7 +8,7 @@ from openpilot.common.constants import CV
 from opendbc.car.structs import car
 from opendbc.car.gm.values import CAR, GMSafetyFlags
 from openpilot.selfdrive.selfdrived.always_on_lateral import (
-  AlwaysOnLateralState, lateral_events_clear, lateral_safety_supported,
+  AlwaysOnLateralState, RECOVERY_DELAY, lateral_events_clear, lateral_safety_supported,
 )
 from openpilot.selfdrive.selfdrived.events import Events, ET, EVENTS, EVENT_NAME
 from openpilot.selfdrive.selfdrived.lateral_panda_health import LateralPandaHealth
@@ -734,8 +734,11 @@ def recovering_state():
   return state
 
 
+RECOVERY_REQUEST_TIME = 11. + RECOVERY_DELAY
+
+
 def clean_countdown(state, start=11., **kwargs):
-  for i in range(301):
+  for i in range(round(RECOVERY_DELAY / .01) + 1):
     step(state, now=start+i*.01, firmware_suspended=True, firmware_allowed=False, **kwargs)
   return state
 
@@ -746,20 +749,31 @@ def test_transient_recovery_countdown_and_firmware_ack():
   assert state.rearming and state.suspended and not state.rearm_request and not state.requested
   clean_countdown(state)
   assert state.rearm_request and state.requested and not state.active
-  step(state, now=14.01)
+  step(state, now=RECOVERY_REQUEST_TIME + .01)
   assert state.active and not state.rearming and not state.rearm_request
+
+
+def test_recovery_requires_exactly_one_continuously_clean_second():
+  state = recovering_state()
+  for i in range(100):
+    step(state, now=11. + i * .01, firmware_suspended=True, firmware_allowed=False)
+    assert state.rearming and state.suspended and not state.rearm_request and not state.requested
+  step(state, now=11.999, firmware_suspended=True, firmware_allowed=False)
+  assert state.suspended and not state.rearm_request and not state.requested
+  step(state, now=12., firmware_suspended=True, firmware_allowed=False)
+  assert state.rearming and state.rearm_request and state.requested and not state.active
 
 
 def test_recovery_timeout_does_not_repeat_and_immediate_recurrence_requires_driver():
   state = clean_countdown(recovering_state())
   for i in range(1, 502):
-    step(state, now=14+i*.01, firmware_suspended=True, firmware_allowed=False)
+    step(state, now=RECOVERY_REQUEST_TIME+i*.01, firmware_suspended=True, firmware_allowed=False)
   assert state.suspended and not state.rearming and not state.requested
   step(state, now=20., rearm=True)
   assert state.active
   state = clean_countdown(recovering_state())
-  step(state, now=14.01)
-  step(state, now=14.02, ready=False, recoverable_fault=True, firmware_allowed=False)
+  step(state, now=RECOVERY_REQUEST_TIME + .01)
+  step(state, now=RECOVERY_REQUEST_TIME + .02, ready=False, recoverable_fault=True, firmware_allowed=False)
   clean_countdown(state, start=15.)
   assert state.suspended and not state.rearming
 
@@ -775,12 +789,28 @@ def test_independent_fault_cancels_transient_recovery(gate):
 @pytest.mark.parametrize('gate', ['paused', 'speed_available', 'recovery_allowed', 'steering_pressed'])
 def test_pause_speed_and_pedals_restart_recovery_countdown(gate):
   state = recovering_state()
-  for i in range(200):
+  for i in range(50):
     step(state, now=11+i*.01, firmware_suspended=True, firmware_allowed=False)
-  step(state, now=13., firmware_suspended=True, firmware_allowed=False, **{gate: gate in ('paused', 'steering_pressed')})
+  step(state, now=11.5, firmware_suspended=True, firmware_allowed=False, **{gate: gate in ('paused', 'steering_pressed')})
   assert not state.rearming and not state.rearm_request
-  clean_countdown(state, start=14.)
-  assert state.rearm_request
+  for i in range(100):
+    step(state, now=11.51+i*.01, firmware_suspended=True, firmware_allowed=False)
+    assert state.suspended and not state.rearm_request and not state.requested
+  step(state, now=12.51, firmware_suspended=True, firmware_allowed=False)
+  assert state.rearm_request and state.requested and not state.active
+
+
+def test_new_transient_fault_restarts_the_full_clean_second():
+  state = recovering_state()
+  for i in range(50):
+    step(state, now=11+i*.01, firmware_suspended=True, firmware_allowed=False)
+  step(state, now=11.5, ready=False, recoverable_fault=True, firmware_suspended=True, firmware_allowed=False)
+  assert state.suspended and not state.rearming and not state.rearm_request
+  for i in range(100):
+    step(state, now=11.51+i*.01, firmware_suspended=True, firmware_allowed=False)
+    assert state.suspended and not state.rearm_request and not state.requested
+  step(state, now=12.51, firmware_suspended=True, firmware_allowed=False)
+  assert state.rearm_request and state.requested and not state.active
 
 
 def test_sample_gap_cannot_count_as_clean_recovery_time():
@@ -836,15 +866,15 @@ def test_steering_override_during_recovery_waits_for_panda_ack():
   assert state.rearm_request and state.requested and not state.active
   # F1: driver torque was observed 100.115 ms after the request, and Panda's
   # acknowledgement arrived 155.483 ms after it. This used to relatch the host.
-  step(state, now=14.100115, steering_pressed=True, firmware_suspended=True, firmware_allowed=False)
+  step(state, now=RECOVERY_REQUEST_TIME + .100115, steering_pressed=True, firmware_suspended=True, firmware_allowed=False)
   assert state.rearm_request and state.rearming and state.requested and not state.suspended
-  step(state, now=14.155483, steering_pressed=True)
+  step(state, now=RECOVERY_REQUEST_TIME + .155483, steering_pressed=True)
   assert state.active and not state.suspended and not state.rearm_request and not state.rearming
-  step(state, now=14.2, steering_pressed=True)
+  step(state, now=RECOVERY_REQUEST_TIME + .2, steering_pressed=True)
   assert state.active and not state.rearm_request
   # The successful attempt is still consumed: a new fault cannot immediately
   # start another automatic recovery, even with the driver's hands quiet.
-  step(state, now=14.21, ready=False, recoverable_fault=True, firmware_allowed=False)
+  step(state, now=RECOVERY_REQUEST_TIME + .21, ready=False, recoverable_fault=True, firmware_allowed=False)
   clean_countdown(state, start=15.)
   assert state.suspended and not state.rearming and not state.rearm_request
 
@@ -852,10 +882,10 @@ def test_steering_override_during_recovery_waits_for_panda_ack():
 @pytest.mark.parametrize('gate', ['ready', 'supported', 'paused', 'speed_available', 'recovery_allowed'])
 def test_hard_gate_during_recovery_cannot_be_overridden_by_late_ack(gate):
   state = clean_countdown(recovering_state())
-  step(state, now=14.1, steering_pressed=True, firmware_suspended=True, firmware_allowed=False,
+  step(state, now=RECOVERY_REQUEST_TIME + .1, steering_pressed=True, firmware_suspended=True, firmware_allowed=False,
        **{gate: gate == 'paused'})
   assert state.suspended and not state.requested and not state.rearm_request
-  step(state, now=14.15, steering_pressed=True)
+  step(state, now=RECOVERY_REQUEST_TIME + .15, steering_pressed=True)
   assert state.suspended and not state.active
   clean_countdown(state, start=15.)
   assert state.suspended and not state.rearming and not state.rearm_request
@@ -864,7 +894,7 @@ def test_hard_gate_during_recovery_cannot_be_overridden_by_late_ack(gate):
 def test_steering_override_cannot_extend_recovery_ack_timeout():
   state = clean_countdown(recovering_state())
   for i in range(1, 102):
-    step(state, now=14.+i*.01, steering_pressed=True, firmware_suspended=True, firmware_allowed=False)
+    step(state, now=RECOVERY_REQUEST_TIME+i*.01, steering_pressed=True, firmware_suspended=True, firmware_allowed=False)
   assert state.suspended and not state.requested and not state.rearming and not state.rearm_request
   clean_countdown(state, start=16.)
   assert state.suspended and not state.rearm_request
@@ -897,16 +927,16 @@ def test_selfdrived_recovery_distinguishes_steering_override_from_hard_gates(mon
     sd.sm['pandaStates'][0].lateralSuspended = not acknowledged
     sd.update_always_on_lateral(CS)
 
-  update(14.100115)
+  update(RECOVERY_REQUEST_TIME + .100115)
   if interruption == 'steering':
     assert sd.always_on_lateral.rearm_request and not sd.always_on_lateral.suspended
-    update(14.155483, acknowledged=True)
+    update(RECOVERY_REQUEST_TIME + .155483, acknowledged=True)
     assert sd.always_on_lateral.active and not sd.always_on_lateral.rearm_request
   else:
     assert sd.always_on_lateral.suspended and not sd.always_on_lateral.rearm_request
     CS.brakePressed = CS.regenBraking = CS.steerFaultTemporary = CS.steeringDisengage = False
     CS.gearShifter = 'drive'
-    update(14.155483, acknowledged=True)
+    update(RECOVERY_REQUEST_TIME + .155483, acknowledged=True)
     assert sd.always_on_lateral.suspended and not sd.always_on_lateral.active
 
 
