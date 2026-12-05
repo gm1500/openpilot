@@ -606,11 +606,11 @@ def test_changed_retained_error_history_cannot_be_bypassed_by_driver_rearm(retai
     assert state.suspended and not state.requested and not state.active
 
 
-def handoff_sample(health, cp, ps, time, receive_errors, *, parked=True, progressing=(True, True)):
+def handoff_sample(health, cp, ps, time, receive_errors, *, parked=True, progressing=(True, True), braked_standstill_drive=False):
   ps.canState2.receiveErrorCnt = receive_errors
   for bus, progress in zip((ps.canState0, ps.canState2), progressing, strict=True):
     bus.totalRxCnt += 20 if progress else 0
-  return health.check(cp, [ps], time, True, parked=parked)
+  return health.check(cp, [ps], time, True, parked=parked, braked_standstill_drive=braked_standstill_drive)
 
 
 def test_e8_parked_handoff_preserves_history_but_never_qualifies_during_receive_error_recovery(inputs):
@@ -647,16 +647,64 @@ def test_parked_rx_check_warmup_waits_for_first_safety_tick_then_two_clean_secon
   assert ps.canState2.totalRxLostCnt == 1
 
 
+def test_112_braked_stationary_shift_preserves_rx_check_witness_until_first_clean_tick(inputs):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 2)
+  ps.safetyRxChecksInvalid = True
+  for i in range(10):
+    assert not handoff_sample(health, cp, ps, 100. + i / 10, 0)
+  # Route 112 shifted to Drive while stationary with the foot brake held,
+  # 69 ms before the first clean RX-check report. The current Panda sample
+  # still reports the initial warmup; no steering may qualify from it.
+  for _ in range(7):
+    assert not health.check(cp, [ps], 100.9, True, braked_standstill_drive=True)
+    assert health._startup_history is not None
+  ps.safetyRxChecksInvalid = False
+  assert not handoff_sample(health, cp, ps, 101., 0, parked=False, braked_standstill_drive=True)
+  assert check_with_rx(health, cp, ps, start=101.) == [False] * 20 + [True, True]
+  assert ps.canState2.totalRxLostCnt == 2
+
+
+@pytest.mark.parametrize('previous_errors,current_errors', [(1, 0), (0, 1), (2, 1)])
+def test_stationary_drive_never_exempts_receive_error_decay(inputs, previous_errors, current_errors):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 2)
+  ps.safetyRxChecksInvalid = True
+  assert not handoff_sample(health, cp, ps, 100., previous_errors)
+  assert not handoff_sample(health, cp, ps, 100.1, current_errors, parked=False, braked_standstill_drive=True)
+  assert health._startup_history is None
+
+
+def test_lost_stationary_brake_evidence_cannot_be_restored_during_rx_warmup(inputs):
+  cp, ps = inputs
+  health = LateralPandaHealth()
+  observe_elm(health, cp, ps, 2)
+  ps.safetyRxChecksInvalid = True
+  assert not handoff_sample(health, cp, ps, 100., 0)
+  assert not handoff_sample(health, cp, ps, 100.1, 0, parked=False, braked_standstill_drive=True)
+  assert health._startup_history is not None
+  assert not health.check(cp, [ps], 100.1, True)
+  assert health._startup_history is None
+  ps.safetyRxChecksInvalid = False
+  assert not handoff_sample(health, cp, ps, 100.2, 0, parked=False, braked_standstill_drive=True)
+  assert not any(check_with_rx(health, cp, ps, start=100.2))
+
+
+@pytest.mark.parametrize('stationary_drive', [False, True])
 @pytest.mark.parametrize('clear_time,qualifies', [(1., True), (1.1, True), (1.3, True), (1.4, False)])
-def test_rx_check_warmup_deadline_does_not_restart_when_checks_clear(inputs, clear_time, qualifies):
+def test_rx_check_warmup_deadline_does_not_restart_when_checks_clear(inputs, clear_time, qualifies, stationary_drive):
   cp, ps = inputs
   health = LateralPandaHealth()
   observe_elm(health, cp, ps, 1)
   ps.safetyRxChecksInvalid = True
   for i in range(round(clear_time * 10)):
-    assert not handoff_sample(health, cp, ps, 100. + i / 10, 0)
+    assert not handoff_sample(health, cp, ps, 100. + i / 10, 0, parked=not stationary_drive or i == 0,
+                              braked_standstill_drive=stationary_drive)
   ps.safetyRxChecksInvalid = False
-  assert not handoff_sample(health, cp, ps, 100. + clear_time, 0)
+  assert not handoff_sample(health, cp, ps, 100. + clear_time, 0, parked=not stationary_drive,
+                            braked_standstill_drive=stationary_drive)
   assert check_with_rx(health, cp, ps, start=100. + clear_time)[-1] is qualifies
 
 
@@ -689,20 +737,19 @@ def test_rx_check_telemetry_grace_does_not_extend_receive_error_deadline(inputs,
   assert check_with_rx(health, cp, ps, start=101.1)[-1] is receive_clears_in_time
 
 
-@pytest.mark.parametrize('change', ['drive', 'stale', 'gap', 'harness', 'panda_restart', 'new_loss', 'stored_error',
+@pytest.mark.parametrize('stationary_drive', [False, True])
+@pytest.mark.parametrize('change', ['stale', 'gap', 'harness', 'panda_restart', 'new_loss', 'stored_error',
                                     'current_error', 'receive_error', 'transmit_error', 'bus_off', 'warning', 'passive',
                                     'can0_stalls', 'can2_stalls', 'heartbeat', 'nmi_reset', 'hardfault_reset',
                                     'transport_error', 'rx_invalid_count', 'extra_fault', 'elm_again', 'changed_duplicate'])
-def test_rx_check_warmup_does_not_exempt_other_faults_or_missing_evidence(inputs, change):
+def test_rx_check_warmup_does_not_exempt_other_faults_or_missing_evidence(inputs, change, stationary_drive):
   cp, ps = inputs
   health = LateralPandaHealth()
   observe_elm(health, cp, ps, 1)
   ps.safetyRxChecksInvalid = True
   assert not handoff_sample(health, cp, ps, 100., 0)
-  time, parked, progressing = 100.1, True, (True, True)
-  if change == 'drive':
-    parked = False
-  elif change == 'stale':
+  time, parked, progressing = 100.1, not stationary_drive, (True, True)
+  if change == 'stale':
     assert not health.check(cp, [ps], 100., False, parked=True)
   elif change == 'gap':
     time = 100.31
@@ -737,7 +784,8 @@ def test_rx_check_warmup_does_not_exempt_other_faults_or_missing_evidence(inputs
   elif change == 'changed_duplicate':
     time = 100.
     ps.safetyRxChecksInvalid = False
-  assert not handoff_sample(health, cp, ps, time, 0, parked=parked, progressing=progressing)
+  assert not handoff_sample(health, cp, ps, time, 0, parked=parked, progressing=progressing,
+                            braked_standstill_drive=stationary_drive)
   assert health._startup_history is None
 
 
@@ -765,12 +813,12 @@ def test_rx_check_warmup_is_only_initial_invalid_status_and_cannot_recur(inputs,
 
 
 @pytest.mark.parametrize('parked_elm,parked_gm', [(False, True), (True, False), (False, False)])
-def test_rx_check_warmup_requires_verified_park_before_and_during_handoff(inputs, parked_elm, parked_gm):
+def test_rx_check_warmup_requires_verified_park_before_and_at_handoff_start(inputs, parked_elm, parked_gm):
   cp, ps = inputs
   health = LateralPandaHealth()
   observe_elm(health, cp, ps, 1, parked=parked_elm)
   ps.safetyRxChecksInvalid = True
-  assert not handoff_sample(health, cp, ps, 100., 0, parked=parked_gm)
+  assert not handoff_sample(health, cp, ps, 100., 0, parked=parked_gm, braked_standstill_drive=not parked_gm)
   assert health._startup_history is None
 
 

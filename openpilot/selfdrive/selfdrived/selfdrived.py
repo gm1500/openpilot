@@ -578,7 +578,10 @@ class SelfdriveD:
                    (REPLAY or 0 <= now - self.sm.recv_time['pandaStates'] <= .3))
     parked = (car_state_fresh and CS.canValid and not CS.canTimeout and CS.standstill and
               CS.gearShifter == car.CarState.GearShifter.park)
-    panda_healthy = self.lateral_panda_health.check(self.CP, pandas, panda_time, panda_fresh, parked=parked)
+    braked_standstill_drive = (car_state_fresh and CS.canValid and not CS.canTimeout and CS.standstill and CS.brakePressed and
+                               CS.gearShifter == car.CarState.GearShifter.drive and CS.vEgoRaw == 0.)
+    panda_healthy = self.lateral_panda_health.check(self.CP, pandas, panda_time, panda_fresh, parked=parked,
+                                                   braked_standstill_drive=braked_standstill_drive)
     dm = self.sm['driverMonitoringState']
     settings = self.aol_settings
     paused = ((CS.brakePressed or CS.regenBraking) and not settings.steer_when_braking) or CS.parkingBrake or CS.gearShifter != car.CarState.GearShifter.drive
