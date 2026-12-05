@@ -286,6 +286,61 @@ def test_selfdrived_stationary_park_door_pause_resumes_without_cruise(monkeypatc
   assert not sd.enabled and not CS.buttonEnable
 
 
+@pytest.mark.parametrize('field,value', [
+  (None, None), ('vEgo', .001), ('car_state_age', .16), ('car_state_age', -.01), ('car_state_valid', False),
+  ('canValid', False), ('canTimeout', True), ('standstill', False), ('brakePressed', False),
+  ('parking_brake_only', True), ('regen_only', True),
+  ('gearShifter', 'reverse'), ('gearShifter', 'neutral'), ('gearShifter', 'unknown'),
+  ('vEgoRaw', .001), ('vEgoRaw', -.001), ('vEgoRaw', float('nan')), ('vEgoRaw', float('inf')),
+])
+def test_selfdrived_rx_warmup_shift_requires_verified_braked_stationary_drive(monkeypatch, field, value):
+  sd, CS = ready_selfdrived(monkeypatch)
+  sd.CP.networkLocation = 'fwdCamera'
+  ps = sd.sm['pandaStates'][0]
+  ps.pandaType, ps.harnessStatus, ps.faultStatus = 'tres', 'normal', 'faultTemp'
+  ps.faults = ['interruptRateCan2']
+  ps.lateralAllowed = False
+  ps.safetyModel, ps.safetyParam = 'elm327', 1
+  ps.canState2.totalRxLostCnt = 2
+  CS.gearShifter, CS.standstill, CS.vEgo, CS.vEgoRaw, CS.brakePressed = 'park', True, 0., 0., True
+
+  def update(now):
+    mono_time = int(now * 1e9)
+    now = mono_time * 1e-9
+    monkeypatch.setattr('openpilot.selfdrive.selfdrived.selfdrived.time.monotonic', lambda: now)
+    sd.car_state_mono_time = now
+    sd.sm.logMonoTime = dict.fromkeys(sd.sm, mono_time)
+    sd.sm.recv_time = dict.fromkeys(sd.sm, now)
+    for bus in (ps.canState0, ps.canState2):
+      bus.totalRxCnt += 100
+    sd.update_always_on_lateral(CS)
+
+  update(99.8)
+  update(99.9)
+  ps.safetyModel, ps.safetyParam = 'gm', sd.CP.safetyConfigs[0].safetyParam
+  ps.safetyRxChecksInvalid = True
+  update(100.)
+  assert sd.lateral_panda_health._startup_history is not None
+  CS.gearShifter = 'drive'
+  if field == 'car_state_valid':
+    sd.car_state_valid = value
+  elif field in ('parking_brake_only', 'regen_only'):
+    CS.brakePressed = False
+    setattr(CS, 'parkingBrake' if field == 'parking_brake_only' else 'regenBraking', value)
+  elif field not in (None, 'car_state_age'):
+    setattr(CS, field, value)
+  if field == 'car_state_age':
+    # Reuse a fresh Panda report while only the carState evidence goes stale
+    # or is timestamped in the future.
+    sd.car_state_mono_time = 100. - value
+    sd.update_always_on_lateral(CS)
+  else:
+    update(100.1)
+  accepted = field in (None, 'vEgo')
+  assert (sd.lateral_panda_health._startup_history is not None) is accepted
+  assert not sd.always_on_lateral.requested and not sd.always_on_lateral.active
+
+
 @pytest.mark.parametrize('condition', ['drive', 'drive_brake', 'drive_parking_brake', 'reverse', 'neutral',
                                      'moving', 'stale', 'invalid', 'can_invalid', 'can_timeout'])
 def test_selfdrived_park_door_exception_requires_verified_stationary_park(monkeypatch, condition):

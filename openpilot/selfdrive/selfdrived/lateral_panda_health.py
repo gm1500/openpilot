@@ -20,7 +20,9 @@ error counter or invalid RX checks awaiting Panda's next 1 Hz safety tick.
 Preserve the prior history for at most one second of receive-error recovery or
 one safety tick plus a fresh telemetry interval for RX-check warmup. Do not
 qualify steering until both are clear and the normal two-second clean
-observation completes.
+observation completes. An already-started parked RX-check-only warmup may
+retain its history through a verified stationary, brake-held shift to Drive;
+receive-error recovery still requires Park.
 Loss of this health qualification requires explicit driver rearming; the
 transient steering/traction recovery path never overrides it.
 """
@@ -105,7 +107,7 @@ class LateralPandaHealth:
     self._handoff_rx_checks_invalid = False
     self._reset()
 
-  def _observe_startup(self, pandas, sample_time, parked):
+  def _observe_startup(self, pandas, sample_time, parked, braked_standstill_drive):
     if self._startup_seen and self._startup_history is None:
       return
     if len(pandas) != 1:
@@ -140,7 +142,12 @@ class LateralPandaHealth:
       distinct = sample_time != self._handoff_recovery_sample
       elapsed = sample_time - self._handoff_recovery_since
       deadline = RX_CHECK_WARMUP_SECONDS if self._handoff_rx_checks_invalid else HANDOFF_RECOVERY_SECONDS
-      if (elm or not parked or elapsed > deadline or
+      # RX-check status only updates at 1 Hz. Preserve the prior Park witness
+      # through a stationary shift while that initial status catches up. This
+      # does not exempt receive errors or permit steering before checks clear.
+      stationary_rx_warmup = (braked_standstill_drive and self._handoff_rx_checks_invalid and
+                              not (receive_errors or self._handoff_receive_errors))
+      if (elm or (not parked and not stationary_rx_warmup) or elapsed > deadline or
           (elapsed > HANDOFF_RECOVERY_SECONDS and (receive_errors or self._handoff_receive_errors)) or
           (sample_time != self._startup_time and not (rx[0] > self._startup_rx[0] and rx[1] > self._startup_rx[1])) or
           (distinct and receive_errors and receive_errors >= self._handoff_receive_errors) or
@@ -180,12 +187,13 @@ class LateralPandaHealth:
     self._quiet_snapshot = None
     self._qualified = False
 
-  def check(self, CP, pandas, sample_time: float, fresh: bool, *, parked: bool = False) -> bool:
+  def check(self, CP, pandas, sample_time: float, fresh: bool, *, parked: bool = False,
+            braked_standstill_drive: bool = False) -> bool:
     if not fresh or not math.isfinite(sample_time) or sample_time <= 0 or not pandas:
       self._startup_history = None
       self._reset()
       return False
-    self._observe_startup(pandas, sample_time, parked)
+    self._observe_startup(pandas, sample_time, parked, braked_standstill_drive)
     if any(not _integrity_clear(ps) for ps in pandas):
       self._reset()
       return False
