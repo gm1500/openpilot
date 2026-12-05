@@ -143,7 +143,7 @@ class SelfdriveD:
     self.events_prev = []
     self.logged_comm_issue = None
     self.not_running_prev = None
-    self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+    self.personality = self._personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.recalibrating_seen = False
     self.startup_cruise_checked = False
     self.dm_lockout_set = False
@@ -744,7 +744,9 @@ class SelfdriveD:
       self.manual_e2e = self.params.get_bool("ExperimentalMode")
       self.always_on_lateral_enabled = bool(self.params.get("AlwaysOnLateral", return_default=True))
       self.aol_settings = AOLSettings.read(self.params)
-      self.personality = self.params.get("LongitudinalPersonality", return_default=True)
+      personality = self.params.get("LongitudinalPersonality", return_default=True)
+      if personality != self._personality_param:
+        self.personality = self._personality_param = personality
       time.sleep(0.1)
 
   def run(self):

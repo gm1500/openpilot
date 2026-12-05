@@ -135,6 +135,32 @@ class TestStopTargetMpc(unittest.TestCase):
     self.assertEqual(predicted.crash_cnt, 0)
     self.assertEqual(predicted.solution_status, 0)
 
+  def test_standstill_fallback_rejects_optimistic_close_lead_motion(self):
+    mpc = LongitudinalMpc()
+    mpc.set_cur_state(0., 0.)
+    prediction = NS(a=[0.] + [2.] * (len(ModelConstants.LEAD_T_IDXS) - 1))
+    trajectories = [mpc.process_lead(prediction, radar(distance).leadOne)
+                    for distance in (STOP_DISTANCE, STOP_DISTANCE + .25, STOP_DISTANCE + .5)]
+    # A close lead measured stationary must stay stationary despite the model
+    # predicting departure. Farther away, model motion is restored gradually.
+    np.testing.assert_allclose(trajectories[0][:, 0], STOP_DISTANCE)
+    np.testing.assert_allclose(trajectories[0][:, 1], 0.)
+    self.assertGreater(trajectories[1][-1, 1], trajectories[0][-1, 1])
+    self.assertGreater(trajectories[2][-1, 1], trajectories[1][-1, 1])
+
+  def test_standstill_fallback_for_both_leads_preserves_virtual_stop(self):
+    predictions = NS(leadsV3=[NS(a=[0.] + [2.] * (len(ModelConstants.LEAD_T_IDXS) - 1)) for _ in range(2)])
+    for second in (False, True):
+      with self.subTest(second=second):
+        mpc = LongitudinalMpc()
+        mpc.set_cur_state(0., 0.)
+        mpc.update(predictions, radar(STOP_DISTANCE, second), stop_distance=20.)
+        np.testing.assert_allclose(mpc.params[:, 2], STOP_DISTANCE)
+        np.testing.assert_allclose(mpc.params[:, 6], 20. + STOP_DISTANCE)
+        self.assertEqual(mpc.source, log.LongitudinalPlan.LongitudinalPlanSource.lead1 if second else
+                         log.LongitudinalPlan.LongitudinalPlanSource.lead0)
+        self.assertEqual(mpc.solution_status, 0)
+
   def test_stop_hold_survives_lead_departure_until_model_release(self):
     mpc, target = LongitudinalMpc(), E2EStopTarget()
     mpc.set_cur_state(0., 0.)

@@ -25,7 +25,9 @@ class DrivingLayoutMici(NavScroller):
     always_on_dm_toggle = BigParamControl("always-on driver monitor", "AlwaysOnDM", description="Monitor the driver even when openpilot is not engaged.")
     self._e2e_toggle = BigParamControl("E2E driving", "ExperimentalMode", description=DESCRIPTIONS["ExperimentalMode"],
                                        toggle_callback=ui_state.set_experimental_mode)
-    aol_toggle = BigParamControl("AOL", "AlwaysOnLateral", description=DESCRIPTIONS["AlwaysOnLateral"],
+    aol_toggle = BigParamControl("always on steering", "AlwaysOnLateral",
+                                description="Keep steering assistance ready when cruise is off. Cancel cancels cruise only.\n" +
+                                            "Driver monitoring remains required. Hold the steering-wheel icon to switch this setting.",
                                 toggle_callback=ui_state.set_always_on_lateral)
     enable_openpilot = BigParamControl("enable openpilot", "OpenpilotEnabledToggle", toggle_callback=restart_needed_callback,
                                        description="Enable to use openpilot driver assistance.\n" +
