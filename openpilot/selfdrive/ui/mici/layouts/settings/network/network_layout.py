@@ -14,7 +14,7 @@ class NetworkLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
 
-    self._wifi_manager = WifiManager()
+    self._wifi_manager = WifiManager(auto_tethering=True)
     self._wifi_manager.set_active(False)
     self._wifi_ui = WifiUIMici(self._wifi_manager)
 
@@ -31,6 +31,8 @@ class NetworkLayoutMici(NavScroller):
 
     self._tethering_toggle_btn = BigToggle("enable tethering", "", toggle_callback=tethering_toggle_callback,
                                            description="Share the device's internet connection through a Wi-Fi hotspot.")
+    self._auto_tethering_btn = BigParamControl("automatic tethering", "AutoTethering",
+                                               description="Turn tethering on while driving and off when parked, then scan and reconnect to saved Wi-Fi.")
 
     def tethering_password_callback(password: str):
       if password:
@@ -96,6 +98,7 @@ class NetworkLayoutMici(NavScroller):
       self._esim_button,
       self._network_metered_btn,
       self._tethering_toggle_btn,
+      self._auto_tethering_btn,
       self._tethering_password_btn,
       # /* Advanced settings
       self._roaming_btn,
@@ -106,6 +109,7 @@ class NetworkLayoutMici(NavScroller):
 
   def _update_state(self):
     super()._update_state()
+    self._auto_tethering_btn.refresh()
 
     show_cell_settings = not ui_state.prime_state.is_full_prime()
     self._wifi_manager.set_ipv4_forward(show_cell_settings)

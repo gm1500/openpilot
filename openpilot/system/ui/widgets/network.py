@@ -111,6 +111,10 @@ class AdvancedNetworkSettings(Widget):
     # Tethering
     self._tethering_action = ToggleAction(initial_state=False)
     tethering_btn = ListItem(lambda: tr("Enable Tethering"), action_item=self._tethering_action, callback=self._toggle_tethering)
+    self._auto_tethering_action = ToggleAction(initial_state=self._params.get_bool("AutoTethering"))
+    auto_tethering_btn = ListItem(lambda: tr("Automatic Tethering"),
+                                  description=lambda: tr("Turn tethering on while driving and off when parked, then scan and reconnect to saved Wi-Fi."),
+                                  action_item=self._auto_tethering_action, callback=self._toggle_auto_tethering)
 
     # Edit tethering password
     self._tethering_password_action = ButtonAction(lambda: tr("EDIT"))
@@ -139,6 +143,7 @@ class AdvancedNetworkSettings(Widget):
 
     items: list[Widget] = [
       tethering_btn,
+      auto_tethering_btn,
       tethering_password_btn,
       text_item(lambda: tr("IP Address"), lambda: self._wifi_manager.ipv4_address),
       self._roaming_btn,
@@ -172,6 +177,9 @@ class AdvancedNetworkSettings(Widget):
 
   def _toggle_roaming(self):
     self._params.put_bool("GsmRoaming", self._roaming_action.get_state(), block=True)
+
+  def _toggle_auto_tethering(self):
+    self._params.put_bool("AutoTethering", self._auto_tethering_action.get_state(), block=True)
 
   def _edit_apn(self):
     def update_apn(result: DialogResult):
@@ -247,6 +255,7 @@ class AdvancedNetworkSettings(Widget):
 
   def _update_state(self):
     self._wifi_manager.process_callbacks()
+    self._auto_tethering_action.set_state(self._params.get_bool("AutoTethering"))
 
     # If not using prime SIM, show GSM settings and enable IPv4 forwarding
     show_cell_settings = self._prime_state.get_type() in self._cell_prime_types
