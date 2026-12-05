@@ -369,11 +369,13 @@ def test_selfdrived_existing_fault_survives_park_door_cycle(monkeypatch):
   assert sd.always_on_lateral.suspended and not sd.always_on_lateral.requested
 
 
-@pytest.mark.parametrize('fault', ['driver_lockout', 'driver_alert', 'calibration', 'can', 'steering', 'heartbeat', 'relay'])
+@pytest.mark.parametrize('fault', ['driver_lockout', 'sleep_lockout', 'driver_alert', 'calibration', 'can', 'steering', 'heartbeat', 'relay'])
 def test_selfdrived_faults_never_activate_lateral_only(monkeypatch, fault):
   sd, CS = ready_selfdrived(monkeypatch)
-  if fault == 'driver_lockout':
+  if fault in ('driver_lockout', 'sleep_lockout'):
     sd.sm['driverMonitoringState'].lockout = True
+    sd.sm['driverMonitoringState'].lockoutUntilRestart = fault == 'sleep_lockout'
+    sd.sm['driverMonitoringState'].sleepAlert1Count = 15 if fault == 'sleep_lockout' else 0
   elif fault == 'driver_alert':
     sd.sm['driverMonitoringState'].alertLevel = 'three'
   elif fault == 'calibration':

@@ -112,3 +112,32 @@ def test_rearming_hands_flash_only_for_fresh_recovery():
   assert bright.a > dim.a
   stale = E2EButtonState(lateral_requested=True, lateral_rearming=True, fresh=False)
   assert button_colors(stale, now=0.)[1].a == button_colors(stale, now=.25)[1].a
+
+
+def test_mici_driving_settings_construct_and_sync_single_aol_toggle(monkeypatch, tmp_path):
+  from openpilot.selfdrive.ui.mici.layouts.settings import driving
+  from openpilot.selfdrive.ui.mici.widgets import button
+
+  params = Params(str(tmp_path / 'params'))
+  monkeypatch.setattr(button, 'Params', lambda: params)
+  monkeypatch.setattr(driving.gui_app, 'font', lambda *args: rl.Font())
+  monkeypatch.setattr(driving.gui_app, 'texture', lambda *args: rl.Texture())
+  monkeypatch.setattr(driving.ui_state, 'params', params)
+  monkeypatch.setattr(driving.ui_state, 'update_params', lambda: None)
+  monkeypatch.setattr(driving.ui_state, 'add_engaged_transition_callback', lambda callback: None)
+  monkeypatch.setattr(driving.ui_state, 'set_always_on_lateral', lambda value: params.put_bool('AlwaysOnLateral', value, block=True))
+  layout = driving.DrivingLayoutMici()
+  aol_controls = [item for key, item in layout._refresh_toggles if key == 'AlwaysOnLateral']
+  assert len(aol_controls) == 1
+  toggle = aol_controls[0]
+  assert toggle.text == 'always on steering'
+  layout._update_toggles()
+  assert toggle._checked  # default-on preference also applies before first save
+
+  toggle._toggle_callback(False)
+  layout._update_toggles()
+  assert not params.get_bool('AlwaysOnLateral')
+  assert not toggle._checked
+  params.put_bool('AlwaysOnLateral', True, block=True)
+  layout._update_toggles()
+  assert toggle._checked  # reflect changes made through the steering-wheel icon

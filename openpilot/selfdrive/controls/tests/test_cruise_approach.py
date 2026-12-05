@@ -8,7 +8,7 @@ import numpy as np
 
 from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
 from openpilot.selfdrive.controls.lib.longitudinal_planner import (
-  A_CRUISE_MIN, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS, J_CRUISE_BP, J_CRUISE_VALS, get_cruise_accel,
+  A_CRUISE_MIN, A_FORCE_DECEL_MIN, A_CRUISE_MAX_BP, A_CRUISE_MAX_VALS, J_CRUISE_BP, J_CRUISE_VALS, get_cruise_accel,
 )
 from openpilot.selfdrive.controls.tests import test_longitudinal_modes as modes
 
@@ -98,6 +98,45 @@ class TestCruiseApproach(unittest.TestCase):
     self.assertGreater(plan.aTarget, previous)
     self.assertLessEqual(plan.aTarget - previous, jerk * .05 + 1e-6)
     self.assertFalse(plan.slcE2eFallback)
+
+  def test_cruise_tapers_when_planned_speed_exceeds_set_before_measured_speed(self):
+    # The truck is still below SET, but the accumulated acceleration request
+    # already puts the planner beyond it. Cruise must start tapering now.
+    h = self.harness(99.)
+    h.sm['carState'].vCruise = 100.
+    h.planner.v_desired_filter.x = 100.5 / 3.6
+    h.planner.a_cruise = h.planner.output_a_target = 0.
+    plan = h.tick()
+    self.assertLess(h.planner.a_cruise, 0.)
+    self.assertLessEqual(plan.aTarget, h.planner.a_cruise + 1e-6)
+
+  def test_force_decel_keeps_stronger_braking_in_chill_and_e2e(self):
+    for fallback in (False, True):
+      for force_decel, expected in ((False, A_CRUISE_MIN), (True, A_FORCE_DECEL_MIN)):
+        with self.subTest(fallback=fallback, force_decel=force_decel):
+          h = self.harness(60., fallback=fallback)
+          h.sm['carState'].vCruise = 40.
+          h.sm['controlsState'].forceDecel = force_decel
+          for _ in range(120):
+            plan = h.tick()
+          self.assertAlmostEqual(h.planner.a_cruise, expected, places=6)
+          self.assertAlmostEqual(plan.aTarget, expected, places=6)
+          self.assertEqual(str(plan.longitudinalPlanSource), 'cruise')
+
+  def test_force_decel_does_not_limit_stronger_lead_or_model_braking(self):
+    for fallback in (False, True):
+      with self.subTest(fallback=fallback):
+        h = self.harness(60., fallback=fallback)
+        h.sm['controlsState'].forceDecel = True
+        if fallback:
+          h.sm['modelV2'].action.desiredAcceleration = -2.
+        else:
+          lead = h.sm['radarState'].leadOne
+          lead.present, lead.dRel, lead.vLead, lead.vRel = True, 12., 2., 2. - 60. / 3.6
+          lead.aLeadTau, lead.modelProb = 1.5, .99
+        for _ in range(20):
+          plan = h.tick()
+        self.assertLess(plan.aTarget, A_FORCE_DECEL_MIN)
 
   def test_recovery_applies_lower_ceiling_even_with_large_previous_output(self):
     h = self.harness(60., fallback=True)
