@@ -25,7 +25,7 @@ BLOCKING_TYPES = (ET.NO_ENTRY, ET.USER_DISABLE, ET.SOFT_DISABLE, ET.IMMEDIATE_DI
 
 RECOVERABLE_EVENTS = frozenset((EventName.espActive, EventName.espDisabled,
                                 EventName.steerTempUnavailable, EventName.steerTempUnavailableSilent))
-RECOVERY_DELAY = 3.
+RECOVERY_DELAY = 1.
 RECOVERY_ACK_TIMEOUT = 1.
 RECOVERY_COOLDOWN = 30.
 
