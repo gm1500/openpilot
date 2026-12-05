@@ -54,10 +54,17 @@ class TestCellularTtl(unittest.TestCase):
     self.driver = self.driver_patch.start()
     self.addCleanup(self.driver_patch.stop)
     self.driver.resolve.return_value = Path("/sys/bus/usb/drivers/cdc_ether")
+    self.routes_patch = patch.object(network, "IPV4_ROUTES")
+    self.routes = self.routes_patch.start()
+    self.addCleanup(self.routes_patch.stop)
+    self.set_routes()
     self.owned_rule = tuple(network.CELLULAR_TTL_RULE)
 
   def configure(self, apn="sp.telus.com", modem="EG25GGBR07A08M2G"):
     network.configure_cellular_ttl(apn, modem)
+
+  def set_routes(self, *rows):
+    self.routes.read_text.return_value = "Iface Destination Gateway Flags RefCnt Use Metric Mask MTU Window IRTT\n" + "\n".join(rows)
 
   def test_supported_apns_are_normalized(self):
     for apn in ("sp.telus.com", "isp.telus.com", "  SP.TELUS.COM\n"):
@@ -119,6 +126,63 @@ class TestCellularTtl(unittest.TestCase):
     self.assertEqual(self.firewall.rules, [])
     self.configure()
     self.driver.resolve.return_value = Path("/sys/bus/usb/drivers/qmi_wwan")
+    self.configure()
+    self.assertEqual(self.firewall.rules, [])
+
+  def test_ppp_keeps_default_ttl_even_with_ecm_interface_present(self):
+    self.set_routes("ppp0 00000000 40404040 0003 0 0 1000 00000000 0 0 0")
+    self.configure()
+    self.assertEqual(self.firewall.rules, [])
+
+  def test_unused_or_less_preferred_ppp_does_not_disable_ecm(self):
+    for ppp_route in ("", "ppp0 40404040 00000000 0005 0 0 0 FFFFFFFF 0 0 0",
+                      "ppp0 00000000 40404040 0002 0 0 1000 00000000 0 0 0",
+                      "ppp0 00000000 40404040 0201 0 0 1000 00000000 0 0 0",
+                      "ppp0 00000000 40404040 0003 0 0 3000 00000000 0 0 0"):
+      with self.subTest(ppp_route=ppp_route):
+        self.set_routes("wwan0 00000000 01E1A8C0 0003 0 0 2000 00000000 0 0 0", ppp_route)
+        self.configure()
+        self.assertEqual(self.firewall.rules, [self.owned_rule])
+
+  def test_ppp_cellular_fallback_behind_wifi_removes_ecm_rule(self):
+    self.configure()
+    self.set_routes("wlan0 00000000 0101A8C0 0003 0 0 600 00000000 0 0 0",
+                    "ppp0 00000000 40404040 0003 0 0 1000 00000000 0 0 0",
+                    "wwan0 00000000 01E1A8C0 0003 0 0 2000 00000000 0 0 0")
+    self.configure()
+    self.assertEqual(self.firewall.rules, [])
+
+  def test_ecm_to_ppp_and_back_preserves_unrelated_rules(self):
+    manual = ("OUTPUT", "-o", "wwan0", "-j", "TTL", "--ttl-set", "65")
+    ppp = ("OUTPUT", "-o", "ppp0", "-j", "ACCEPT")
+    wifi = ("OUTPUT", "-o", "wlan0", "-j", "ACCEPT")
+    unrelated = [manual, ppp, wifi]
+    self.firewall.rules = unrelated.copy()
+    self.configure()
+    self.assertEqual(self.firewall.rules, unrelated + [self.owned_rule])
+
+    # AGNOS's PPP modem connection can leave its ECM USB interface visible.
+    self.set_routes("ppp0 00000000 40404040 0003 0 0 1000 00000000 0 0 0")
+    self.configure()
+    self.assertEqual(self.firewall.rules, unrelated)
+    self.firewall.calls.clear()
+    self.configure()
+    self.assertTrue(all("-C" in args for args, _ in self.firewall.calls))
+
+    self.set_routes()
+    self.configure()
+    self.assertEqual(self.firewall.rules, unrelated + [self.owned_rule])
+
+  def test_route_probe_failure_preserves_rule_and_next_poll_recovers(self):
+    self.configure()
+    self.routes.read_text.side_effect = OSError("route probe failed")
+    self.firewall.calls.clear()
+    with self.assertRaises(OSError):
+      self.configure()
+    self.assertEqual(self.firewall.rules, [self.owned_rule])
+    self.assertEqual(self.firewall.calls, [])
+    self.routes.read_text.side_effect = None
+    self.set_routes("ppp0 00000000 40404040 0003 0 0 1000 00000000 0 0 0")
     self.configure()
     self.assertEqual(self.firewall.rules, [])
 
