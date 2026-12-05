@@ -14,7 +14,6 @@ from openpilot.selfdrive.ui import UI_BORDER_SIZE
 from openpilot.selfdrive.ui.onroad.alert_renderer import (ALERT_BORDER_RADIUS, ALERT_COLORS, ALERT_FONT_BIG, ALERT_FONT_SMALL, ALERT_HEIGHTS,
                                                           ALERT_LINE_SPACING, ALERT_MARGIN, ALERT_PADDING, AlertSize, AlertStatus)
 from openpilot.selfdrive.ui.onroad.augmented_road_view import BORDER_COLORS
-from openpilot.selfdrive.ui.onroad.hud_renderer import COLORS, FONT_SIZES, UI_CONFIG
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 
 ASSETS = "training"
@@ -127,7 +126,7 @@ def draw_paragraphs(paragraphs: tuple[Paragraph, ...], x: float, y: float, max_w
 
 
 def draw_distracted_screen(origin: rl.Vector2, photo: rl.Texture):
-  """Redraw the device screen in the photo as the current onroad UI showing the distracted alert"""
+  """Draw the instructional driving display with the distracted alert."""
   screen = rl.Rectangle(origin.x + 1542, origin.y + 388, 465, 235)
   w, h = gui_app.width, gui_app.height
   rl.rl_push_matrix()
@@ -139,17 +138,18 @@ def draw_distracted_screen(origin: rl.Vector2, photo: rl.Texture):
   content = rl.Rectangle(UI_BORDER_SIZE, UI_BORDER_SIZE, w - 2 * UI_BORDER_SIZE, h - 2 * UI_BORDER_SIZE)
   rl.draw_texture_pro(photo, rl.Rectangle(80, 720, 650, 325), content, rl.Vector2(0, 0), 0, rl.WHITE)
 
-  # max and current speed
+  # Keep the photo's original speed illustration self-contained. The live HUD
+  # uses a different speed sign and no longer defines these illustration styles.
   bold, semi_bold, medium = gui_app.font(FontWeight.BOLD), gui_app.font(FontWeight.SEMI_BOLD), gui_app.font(FontWeight.MEDIUM)
-  box = rl.Rectangle(content.x + 60, content.y + 45, UI_CONFIG.set_speed_width_imperial, UI_CONFIG.set_speed_height)
-  rl.draw_rectangle_rounded(box, 0.35, 10, COLORS.BLACK_TRANSLUCENT)
-  rl.draw_rectangle_rounded_lines_ex(box, 0.35, 10, 6, COLORS.BORDER_TRANSLUCENT)
-  for text, font, size, y, color in ((tr("MAX"), semi_bold, FONT_SIZES.max_speed, box.y + 27, COLORS.ENGAGED),
-                                     ("70", bold, FONT_SIZES.set_speed, box.y + 77, COLORS.WHITE)):
+  box = rl.Rectangle(content.x + 60, content.y + 45, 172, 204)
+  rl.draw_rectangle_rounded(box, 0.35, 10, rl.Color(0, 0, 0, 166))
+  rl.draw_rectangle_rounded_lines_ex(box, 0.35, 10, 6, rl.Color(255, 255, 255, 75))
+  for text, font, size, y, color in ((tr("MAX"), semi_bold, 40, box.y + 27, rl.Color(128, 216, 166, 255)),
+                                     ("70", bold, 90, box.y + 77, rl.WHITE)):
     tw = measure_text_cached(font, text, size).x
     rl.draw_text_ex(font, text, rl.Vector2(box.x + (box.width - tw) / 2, y), size, 0, color)
-  for text, font, size, y, color in (("70", bold, FONT_SIZES.current_speed, 180, COLORS.WHITE),
-                                     (tr("mph"), medium, FONT_SIZES.speed_unit, 290, COLORS.WHITE_TRANSLUCENT)):
+  for text, font, size, y, color in (("70", bold, 176, 180, rl.WHITE),
+                                     (tr("mph"), medium, 66, 290, rl.Color(255, 255, 255, 200))):
     ts = measure_text_cached(font, text, size)
     rl.draw_text_ex(font, text, rl.Vector2(content.x + (content.width - ts.x) / 2, y - ts.y / 2), size, 0, color)
 
