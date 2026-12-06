@@ -841,17 +841,63 @@ def test_independent_fault_cancels_transient_recovery(gate):
   assert state.suspended and not state.rearming and not state.rearm_request
 
 
-@pytest.mark.parametrize('gate', ['paused', 'speed_available', 'recovery_allowed', 'steering_pressed'])
+@pytest.mark.parametrize('gate', ['paused', 'speed_available', 'recovery_allowed'])
 def test_pause_speed_and_pedals_restart_recovery_countdown(gate):
   state = recovering_state()
   for i in range(50):
     step(state, now=11+i*.01, firmware_suspended=True, firmware_allowed=False)
-  step(state, now=11.5, firmware_suspended=True, firmware_allowed=False, **{gate: gate in ('paused', 'steering_pressed')})
+  step(state, now=11.5, firmware_suspended=True, firmware_allowed=False, **{gate: gate == 'paused'})
   assert not state.rearming and not state.rearm_request
   for i in range(100):
     step(state, now=11.51+i*.01, firmware_suspended=True, firmware_allowed=False)
     assert state.suspended and not state.rearm_request and not state.requested
   step(state, now=12.51, firmware_suspended=True, firmware_allowed=False)
+  assert state.rearm_request and state.requested and not state.active
+
+
+@pytest.mark.parametrize('brief_quiet_sample', [False, True])
+def test_driver_steering_qualifies_clean_time_but_request_waits_for_quiet(brief_quiet_sample):
+  state = recovering_state()
+  # Route 116's ordinary steering repeatedly ended quiet windows before one
+  # second, despite the temporary EPS fault having already cleared.
+  for i in range(201):
+    steering_pressed = not (brief_quiet_sample and 40 <= i < 50)
+    step(state, now=11. + i * .01, firmware_suspended=True, firmware_allowed=False, steering_pressed=steering_pressed)
+    assert state.rearming and state.suspended and not state.rearm_request and not state.requested
+    assert not state._auto_used
+  # Two healthy seconds have accumulated while the driver steers. The first
+  # quiet sample can request recovery without another full quiet-second wait.
+  step(state, now=13.01, firmware_suspended=True, firmware_allowed=False)
+  assert state.rearm_request and state.requested and not state.active and state._auto_used
+  step(state, now=13.11, firmware_suspended=True, firmware_allowed=False, steering_pressed=True)
+  assert state.rearm_request and state.requested and not state.suspended
+  step(state, now=13.16, steering_pressed=True)
+  assert state.active and not state.rearm_request and not state.rearming
+
+
+@pytest.mark.parametrize('interruption', ['paused', 'speed_available', 'recovery_allowed', 'temporary_fault', 'independent_fault'])
+def test_qualified_recovery_waiting_for_quiet_still_observes_fault_and_pause_gates(interruption):
+  state = clean_countdown(recovering_state(), steering_pressed=True)
+  assert state.rearming and state.suspended and not state.rearm_request
+  if interruption in ('temporary_fault', 'independent_fault'):
+    gates = {'ready': False, 'recoverable_fault': interruption == 'temporary_fault'}
+  else:
+    gates = {interruption: interruption == 'paused'}
+  step(state, now=12.01, firmware_suspended=True, firmware_allowed=False, steering_pressed=True, **gates)
+  assert state.suspended and not state.rearming and not state.rearm_request
+  for i in range(100):
+    step(state, now=12.02 + i * .01, firmware_suspended=True, firmware_allowed=False)
+    assert state.suspended and not state.rearm_request and not state.requested
+  step(state, now=13.02, firmware_suspended=True, firmware_allowed=False)
+  assert state.rearm_request is (interruption != 'independent_fault')
+  assert not state.active
+
+
+def test_sample_gap_discards_clean_time_qualified_while_driver_was_steering():
+  state = clean_countdown(recovering_state(), steering_pressed=True)
+  step(state, now=30., firmware_suspended=True, firmware_allowed=False)
+  assert state.rearming and state.suspended and not state.rearm_request and not state.requested
+  clean_countdown(state, start=30.)
   assert state.rearm_request and state.requested and not state.active
 
 

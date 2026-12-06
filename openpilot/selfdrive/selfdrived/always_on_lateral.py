@@ -122,11 +122,13 @@ class AlwaysOnLateralState:
       if not supported or (not ready and not recoverable_fault):
         self._recoverable = False
       if (self._recoverable and self.suspended and ready and supported and not self.paused and speed_available and
-          recovery_allowed and not steering_pressed and math.isfinite(now)):
+          recovery_allowed and math.isfinite(now)):
         if self._recovery_since is None:
           self._recovery_since = now
         self.rearming = True
-        if now - self._recovery_since >= RECOVERY_DELAY:
+        # Ordinary driver steering does not restart fault-free qualification.
+        # Wait for a quiet steering sample before issuing the recovery request.
+        if now - self._recovery_since >= RECOVERY_DELAY and not steering_pressed:
           self.suspended = False
           self._recoverable = False
           self._auto_used = True
