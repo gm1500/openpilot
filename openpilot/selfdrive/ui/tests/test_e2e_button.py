@@ -331,7 +331,7 @@ def test_acknowledged_pause_remains_orange_below_steering_speed(widget):
 def test_unavailable_hands_have_grey_body_bright_outline_and_fading_forearms(scale, pressed, alpha):
   state = button.E2EButtonState(lateral_requested=True)
   _, body, _ = button.button_colors(state, pressed)
-  with patch.object(button.rl, 'draw_line_ex') as lines, patch.object(button.rl, 'draw_triangle_fan') as fills:
+  with patch.object(button.rl, 'draw_line_ex') as lines, patch.object(button.rl, 'draw_triangle_strip') as fills:
     button.draw_steering_hands(rl.Vector2(96, 96), scale, body, outline=state.hands_outline)
   assert len(fills.call_args_list) > 40
   assert len(lines.call_args_list) > 40

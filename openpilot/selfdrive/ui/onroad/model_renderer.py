@@ -8,7 +8,7 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
 from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, place_lead_bar, project_lead_bar
 from openpilot.selfdrive.ui.onroad.lane_policy_style import boundary_colors
-from openpilot.selfdrive.ui.onroad.overlay_style import ENTRY_FADE_FRACTION, PATH_START_FADE_FRACTION, nominal_lane_width
+from openpilot.selfdrive.ui.onroad.overlay_style import ENTRY_FADE_FRACTION, PATH_END_FADE_FRACTION, nominal_lane_width
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
 from openpilot.selfdrive.ui.onroad.stop_bar import StopBarLabel, _flat_fan, _inset_quad, draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import StopBarPresentation, stop_bar_fade_allowed
@@ -286,17 +286,17 @@ class ModelRenderer(Widget):
       self._draw_overlay(self._path.projected_points, rl.Color(255, 255, 255, 30), path=True)
 
   def _draw_overlay(self, points, color=None, *, gradient=None, path=False):
+    if not path:
+      draw_overlay(self._rect, points, color, gradient=gradient)
+      return
+
     height = self._rect.height
-    edge_fade = ENTRY_FADE_FRACTION * height
-    start_fade = PATH_START_FADE_FRACTION * height if path else edge_fade
-    feather = 0.
-    if path:
-      rect = (self._rect.x, self._rect.y, self._rect.width, height)
-      feather = nominal_lane_width(self._car_space_transform, rect, self._path_offset_z,
-                                   max(self.LANE_LINE_WIDTHS), self._draw_offset())
+    rect = (self._rect.x, self._rect.y, self._rect.width, height)
+    feather = nominal_lane_width(self._car_space_transform, rect, self._path_offset_z,
+                                 max(self.LANE_LINE_WIDTHS), self._draw_offset())
+    # The hood gradient shades the near end after the model overlays are drawn.
     draw_overlay(self._rect, points, color, gradient=gradient, side_feather=feather,
-                 screen_fade=edge_fade, bottom_fade=start_fade, start_fade=start_fade,
-                 end_fade=start_fade if path else 0.)
+                 screen_fade=ENTRY_FADE_FRACTION * height, end_fade=PATH_END_FADE_FRACTION * height)
 
   def _draw_lead_indicator(self):
     # Draw lead vehicles if available
