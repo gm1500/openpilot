@@ -107,7 +107,7 @@ def test_renderer_draws_both_trapezoids_with_existing_palette_and_red_cue(monkey
   assert first[:, 1].min() > 250. + 900. * 1.5 / 15.
 
 
-def test_path_gets_equal_start_and_end_fades_without_fading_lane_tips(monkeypatch):
+def test_only_path_sides_and_far_end_receive_spatial_fades(monkeypatch):
   import raylib_nb as rl
   from openpilot.selfdrive.ui.onroad import model_renderer
 
@@ -116,9 +116,14 @@ def test_path_gets_equal_start_and_end_fades_without_fading_lane_tips(monkeypatc
   renderer._car_space_transform = np.eye(3)
   renderer._path_offset_z = 1.5
   calls = []
-  monkeypatch.setattr(model_renderer, 'draw_overlay', lambda *args, **kwargs: calls.append(kwargs))
+  monkeypatch.setattr(model_renderer, 'draw_overlay', lambda *args, **kwargs: calls.append((args, kwargs)))
   monkeypatch.setattr(model_renderer, 'nominal_lane_width', lambda *args: 18.)
-  renderer._draw_overlay(PATH, path=True)
-  renderer._draw_overlay(PATH)
-  assert calls[0]['start_fade'] == calls[0]['end_fade'] == pytest.approx(.12 * RECT[3])
-  assert calls[1]['end_fade'] == 0.
+  renderer._draw_overlay(PATH, gradient=model_renderer.STOCK_PATH_GRADIENT, path=True)
+  assert calls[0][1] == {'gradient': model_renderer.STOCK_PATH_GRADIENT, 'side_feather': 18.,
+                         'screen_fade': pytest.approx(64. / 1080. * RECT[3]), 'end_fade': pytest.approx(.12 * RECT[3])}
+
+  for color in (rl.Color(255, 255, 255, 178), rl.Color(255, 0, 0, 127)):
+    renderer._draw_overlay(PATH, color)
+    args, options = calls[-1]
+    assert args[2] is color
+    assert options == {'gradient': None}

@@ -2,7 +2,7 @@
 import numpy as np
 
 ENTRY_FADE_FRACTION = 64. / 1080.
-PATH_START_FADE_FRACTION = .12
+PATH_END_FADE_FRACTION = .12
 
 
 def nominal_lane_width(transform, rect, ground_height, half_width, offset=(0., 0.)):

@@ -1,5 +1,6 @@
 import time
 from dataclasses import dataclass
+from functools import lru_cache
 
 import raylib_nb as rl
 
@@ -54,52 +55,58 @@ def read_button_state(ui, now):
     fresh=fresh)
 
 
-def draw_steering_hands(center, scale, color, outline=False):
-  """Filled grips with a bright unavailable outline and fading forearms."""
-  # Paired contour strips form the fingers, hooked thumb, palm, and wrist.
-  # Coordinates are in the original 192 px button's space, relative to its center.
+@lru_cache(maxsize=16)
+def _hand_geometry(cx, cy, scale, rgba, outline):
+  # The icon moves when the viewport changes. Build its points and tints once
+  # per layout/visual state; each draw still blends over the live camera.
+  color = rl.Color(*rgba)
+  shadow = rl.Color(0, 0, 0, round(color.a * .75))
+  edge = rl.Color(220, 228, 235, color.a)
   outer = ((61, -37), (66, -38), (71, -31), (73, -23), (76, -17), (78, -5), (78, 3), (86, 17))
   inner = ((61, -32), (62, -25), (61, -18), (57, -18), (52, -27), (48, -27), (49, -19), (74, 26))
+  shapes = []
   for side in (-1, 1):
     def point(p, side=side):
-      return rl.Vector2(center.x + side * p[0] * scale, center.y + p[1] * scale)
+      return rl.Vector2(cx + side * p[0] * scale, cy + p[1] * scale)
 
-    # A subtle dark separation keeps white hands legible over the white rim.
-    contour = outer + inner[::-1]
-    edge = rl.Color(220, 228, 235, color.a)
+    def band(a, b, c, d, tint, side=side):
+      # A single strip draws the two original triangles in mirrored winding.
+      shapes.append(((a, c, b, d) if side == -1 else (a, b, c, d), tint))
+
+    points = [point(p) for p in outer + inner[::-1]]
+    contour = list(zip(points, points[1:] + points[:1], strict=True))
     if not outline:
-      shadow = rl.Color(0, 0, 0, round(color.a * .75))
-      for i, p in enumerate(contour):
-        rl.draw_line_ex(point(p), point(contour[(i + 1) % len(contour)]), 3 * scale, shadow)
+      shapes.extend((line, shadow) for line in contour)
     for i in range(len(outer) - 1):
-      a, b, c, d = point(outer[i]), point(inner[i]), point(outer[i + 1]), point(inner[i + 1])
-      # Raylib requires counter-clockwise triangles on either mirrored hand.
-      rl.draw_triangle_fan([a, c, b], 3, color) if side == -1 else rl.draw_triangle_fan([a, b, c], 3, color)
-      rl.draw_triangle_fan([b, c, d], 3, color) if side == -1 else rl.draw_triangle_fan([b, d, c], 3, color)
+      band(point(outer[i]), point(inner[i]), point(outer[i + 1]), point(inner[i + 1]), color)
     if outline:
-      # Draw the light contour over the grey body so it stays clear at either UI size.
-      for i, p in enumerate(contour):
-        if i != len(outer) - 1:  # wrist continues into the fading forearm edges
-          rl.draw_line_ex(point(p), point(contour[(i + 1) % len(contour)]), 2.5 * scale, edge)
+      # Leave the wrist open where it joins the forearm.
+      shapes.extend((line, edge) for i, line in enumerate(contour) if i != len(outer) - 1)
 
-    # Narrow, diagonal forearms extend from the wrist. Small contiguous bands
-    # give a smooth alpha falloff without creating or uploading a texture.
-    start_outer, start_inner = outer[-1], inner[-1]
-    end_outer, end_inner = (94, 42), (83, 42)
+    def along(start, end, t, project=point):
+      return project((start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t))
+
+    a, b = point(outer[-1]), point(inner[-1])
     for i in range(24):
-      t0, t1 = i / 24, (i + 1) / 24
-      def along(a, b, t, project=point):
-        return project((a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t))
-      a, b = along(start_outer, end_outer, t0), along(start_inner, end_inner, t0)
-      c, d = along(start_outer, end_outer, t1), along(start_inner, end_inner, t1)
-      fade = 1 - ((t0 + t1) / 2) ** 1.3
-      tint = rl.Color(color.r, color.g, color.b, round(color.a * fade))
-      rl.draw_triangle_fan([a, c, b], 3, tint) if side == -1 else rl.draw_triangle_fan([a, b, c], 3, tint)
-      rl.draw_triangle_fan([b, c, d], 3, tint) if side == -1 else rl.draw_triangle_fan([b, d, c], 3, tint)
+      t = (i + 1) / 24
+      c, d = along(outer[-1], (94, 42), t), along(inner[-1], (83, 42), t)
+      alpha = round(color.a * (1 - ((i + .5) / 24) ** 1.3))
+      band(a, b, c, d, rl.Color(color.r, color.g, color.b, alpha))
       if outline:
-        fading_edge = rl.Color(edge.r, edge.g, edge.b, tint.a)
-        rl.draw_line_ex(a, c, 2.5 * scale, fading_edge)
-        rl.draw_line_ex(b, d, 2.5 * scale, fading_edge)
+        fading_edge = rl.Color(edge.r, edge.g, edge.b, alpha)
+        shapes.extend((((a, c), fading_edge), ((b, d), fading_edge)))
+      a, b = c, d
+  return shapes
+
+
+def draw_steering_hands(center, scale, color, outline=False):
+  """Filled grips with a bright unavailable outline and fading forearms."""
+  width = (2.5 if outline else 3) * scale
+  for points, tint in _hand_geometry(center.x, center.y, scale, (color.r, color.g, color.b, color.a), outline):
+    if len(points) == 2:
+      rl.draw_line_ex(points[0], points[1], width, tint)
+    else:
+      rl.draw_triangle_strip(points, 4, tint)
 
 
 def button_colors(state, pressed=False, now=None):

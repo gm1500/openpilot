@@ -10,7 +10,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 import raylib_nb as rl
 
-from openpilot.selfdrive.ui.onroad.overlay_style import PATH_START_FADE_FRACTION, nominal_lane_width
+from openpilot.selfdrive.ui.onroad.overlay_style import PATH_END_FADE_FRACTION, nominal_lane_width
 
 
 class TestOverlayLoader(unittest.TestCase):
@@ -244,10 +244,10 @@ class TestOverlayRaster(unittest.TestCase):
     self.assertEqual((xs.max()+1, ys.max()+1),
                      (left+int(np.ceil(clip[2]*scale)), top+int(np.ceil(clip[3]*scale))))
 
-  def test_style_keeps_long_start_and_nominal_lane_reference(self):
+  def test_style_keeps_long_far_end_fade_and_nominal_lane_reference(self):
     for screen_height in (720., 1080.):
       viewport_height = screen_height - 40.
-      self.assertGreaterEqual(PATH_START_FADE_FRACTION * viewport_height, .1 * screen_height)
+      self.assertGreaterEqual(PATH_END_FADE_FRACTION * viewport_height, .1 * screen_height)
     transform = np.array([[1080., 2000., 0.], [540., 0., 2000.], [1., 0., 0.]])
     rect = (20., 20., 2120., 1040.)
     width = nominal_lane_width(transform, rect, 1.3, .025)
