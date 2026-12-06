@@ -98,8 +98,8 @@ class AugmentedRoadView(CameraView):
     # Draw colored border based on driving state
     self._draw_border(rect)
 
-  def _handle_mouse_press(self, _):
-    if self._click_callback is not None and not self._hud_renderer.user_interacting():
+  def _handle_mouse_press(self, pos):
+    if self._click_callback is not None and not self._hud_renderer.user_interacting(pos):
       self._click_callback()
 
   def _handle_mouse_release(self, _):
