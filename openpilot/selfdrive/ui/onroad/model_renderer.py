@@ -8,11 +8,13 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
 from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, rounded_triangle
 from openpilot.selfdrive.ui.onroad.lane_policy_style import boundary_colors
+from openpilot.selfdrive.ui.onroad.overlay_style import ENTRY_FADE_FRACTION, PATH_START_FADE_FRACTION, nominal_lane_width
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
 from openpilot.selfdrive.ui.onroad.stop_bar import draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import StopBarPresentation, stop_bar_fade_allowed
 from openpilot.system.ui.lib.application import gui_app, FontWeight
-from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+from openpilot.system.ui.lib.overlay import draw_overlay
+from openpilot.system.ui.lib.polygon import Gradient
 from openpilot.system.ui.widgets import Widget
 
 CLIP_MARGIN = 500
@@ -277,7 +279,7 @@ class ModelRenderer(Widget):
           color = styles[i - 1][0] or color
         elif ui_state.lane_policy_line_color is not None:
           color = ui_state.lane_policy_line_color
-      draw_polygon(self._rect, lane_line.projected_points, rl.Color(*color, int(alpha * 255)))
+      self._draw_overlay(lane_line.projected_points, rl.Color(*color, int(alpha * 255)))
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
@@ -285,18 +287,30 @@ class ModelRenderer(Widget):
 
       alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0)
       color = rl.Color(255, 0, 0, int(alpha * 255))
-      draw_polygon(self._rect, road_edge.projected_points, color)
+      self._draw_overlay(road_edge.projected_points, color)
 
   def _draw_path(self):
     if not self._path.projected_points.size:
       return
 
     if not ui_state.has_longitudinal_control:
-      draw_polygon(self._rect, self._path.projected_points, gradient=STOCK_PATH_GRADIENT)
+      self._draw_overlay(self._path.projected_points, gradient=STOCK_PATH_GRADIENT, path=True)
     elif len(self._path_gradient.colors) > 1:
-      draw_polygon(self._rect, self._path.projected_points, gradient=self._path_gradient)
+      self._draw_overlay(self._path.projected_points, gradient=self._path_gradient, path=True)
     else:
-      draw_polygon(self._rect, self._path.projected_points, rl.Color(255, 255, 255, 30))
+      self._draw_overlay(self._path.projected_points, rl.Color(255, 255, 255, 30), path=True)
+
+  def _draw_overlay(self, points, color=None, *, gradient=None, path=False):
+    height = self._rect.height
+    edge_fade = ENTRY_FADE_FRACTION * height
+    start_fade = PATH_START_FADE_FRACTION * height if path else edge_fade
+    feather = 0.
+    if path:
+      rect = (self._rect.x, self._rect.y, self._rect.width, height)
+      feather = nominal_lane_width(self._car_space_transform, rect, self._path_offset_z,
+                                   max(self.LANE_LINE_WIDTHS), self._draw_offset())
+    draw_overlay(self._rect, points, color, gradient=gradient, side_feather=feather,
+                 screen_fade=edge_fade, bottom_fade=start_fade, start_fade=start_fade)
 
   def _draw_lead_indicator(self):
     # Draw lead vehicles if available

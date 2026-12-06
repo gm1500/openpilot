@@ -1,0 +1,316 @@
+// Native overlay scan conversion, adapted from commaai/raylib src/rcpu.c.
+// This altered version adds bounded opacity bands while retaining its pixel
+// alignment, nonzero winding rule, premultiplied colors, and packed blending.
+//
+// Copyright (c) 2013-2026 Ramon Santamaria (@raysan5)
+//
+// This software is provided "as-is", without any express or implied warranty.
+// In no event will the authors be held liable for any damages arising from the
+// use of this software.
+//
+// Permission is granted to anyone to use this software for any purpose,
+// including commercial applications, and to alter it and redistribute it
+// freely, subject to the following restrictions:
+// 1. The origin of this software must not be misrepresented; you must not claim
+//    that you wrote the original software. If you use this software in a
+//    product, an acknowledgment in the product documentation would be
+//    appreciated but is not required.
+// 2. Altered source versions must be plainly marked as such, and must not be
+//    misrepresented as being the original software.
+// 3. This notice may not be removed or altered from any source distribution.
+
+#include <algorithm>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+
+namespace {
+
+constexpr int MAX_POINTS = 512;
+constexpr int MAX_COLORS = 1024;
+constexpr int MAX_DIMENSION = 1 << 20;
+constexpr float MAX_COORDINATE = 1.0e7f;
+
+struct Point {
+  float x, y;
+};
+
+struct Edge {
+  float x, y, dx_dy, feather;
+  int first_row, end_row, winding;
+};
+
+struct Crossing {
+  float x, feather;
+  int winding;
+};
+
+// Rounded multiplication of all four packed channels by a/255.
+inline uint32_t multiply(uint32_t color, uint32_t a) {
+  uint32_t rb = (color & 0x00ff00ffU) * a + 0x00800080U;
+  uint32_t ga = ((color >> 8) & 0x00ff00ffU) * a + 0x00800080U;
+  rb = ((rb + ((rb >> 8) & 0x00ff00ffU)) >> 8) & 0x00ff00ffU;
+  ga = (ga + ((ga >> 8) & 0x00ff00ffU)) & 0xff00ff00U;
+  return rb | ga;
+}
+
+inline uint32_t premultiply(uint32_t color) {
+  return (multiply(color, color >> 24) & 0x00ffffffU) | (color & 0xff000000U);
+}
+
+inline uint32_t over(uint32_t destination, uint32_t source) {
+  return source + multiply(destination, 255 - (source >> 24));
+}
+
+inline uint32_t opacity(float value) {
+  return static_cast<uint32_t>(std::clamp(value * 255.0f + 0.5f, 0.0f, 255.0f));
+}
+
+// Clamp before converting, including when a projected vertex is far offscreen.
+inline int first_pixel(float coordinate, int lo, int hi) {
+  return static_cast<int>(std::ceil(std::clamp(coordinate - 0.5f, static_cast<float>(lo), static_cast<float>(hi))));
+}
+
+void solid_span(uint32_t *destination, int count, uint32_t color) {
+  if ((color >> 24) == 255) {
+    std::fill_n(destination, count, color);
+  } else if (color != 0) {
+    for (int i = 0; i < count; ++i) destination[i] = over(destination[i], color);
+  }
+}
+
+struct Paint {
+  uint32_t colors[MAX_COLORS];
+  int color_count;
+  float tx, ty, t0;
+  float screen_left, screen_right, screen_inverse;
+  float bottom, bottom_inverse;
+  float cap_x, cap_y, cap_offset;
+};
+
+inline uint32_t color_at(const Paint &paint, float row_t, float center_x) {
+  float t = std::clamp(row_t + paint.tx * center_x, 0.0f, 1.0f);
+  return paint.colors[static_cast<int>(t * (paint.color_count - 1) + 0.5f)];
+}
+
+// Only boundary bands take this path. The ordinary interior remains one
+// constant premultiplied color and the same integer blend as raylib's polygon.
+template <bool horizontal_gradient>
+void faded_span(uint32_t *destination, int x0, int x1, const Paint &paint, float row_t, uint32_t row_color,
+                float row_mask, float cap_row, float left, float right, float left_inverse, float right_inverse) {
+  for (int x = x0; x < x1; ++x) {
+    float center = x + 0.5f;
+    float entry = row_mask;
+    if (paint.screen_inverse > 0.0f) {
+      entry = std::min(entry, (center - paint.screen_left) * paint.screen_inverse);
+      entry = std::min(entry, (paint.screen_right - center) * paint.screen_inverse);
+    }
+    if (paint.cap_x != 0.0f) entry = std::min(entry, cap_row + paint.cap_x * center);
+    float side = 1.0f;
+    if (left_inverse > 0.0f) side = std::min(side, (center - left) * left_inverse);
+    if (right_inverse > 0.0f) side = std::min(side, (right - center) * right_inverse);
+    uint32_t a = opacity(std::max(0.0f, entry) * std::max(0.0f, side));
+    if (a != 0) {
+      uint32_t color = horizontal_gradient ? color_at(paint, row_t, center) : row_color;
+      color = multiply(color, a);
+      destination[x] = over(destination[x], color);
+    }
+  }
+}
+
+void fill_span(uint32_t *destination, int x0, int x1, int y, const Crossing &left, const Crossing &right,
+               const Paint &paint) {
+  float center_y = y + 0.5f;
+  float row_t = paint.t0 + paint.ty * center_y;
+  uint32_t row_color = color_at(paint, row_t, x0 + 0.5f);
+  if (row_color == 0 && (paint.color_count == 1 || paint.tx == 0.0f)) return;
+  float row_mask = 1.0f;
+  if (paint.bottom_inverse > 0.0f) row_mask = std::min(row_mask, (paint.bottom - center_y) * paint.bottom_inverse);
+  float cap_row = paint.cap_offset + paint.cap_y * center_y;
+  if (paint.cap_x == 0.0f) row_mask = std::min(row_mask, cap_row);
+  if (row_mask <= 0.0f) return;
+
+  // Feather inward, without narrowing or moving the polygon's outer geometry.
+  // Width is perpendicular to each actual side edge; at narrow spans each
+  // feather is capped at half the span so the center keeps its original color.
+  float half_width = std::max(0.0f, (right.x - left.x) * 0.5f);
+  float left_width = std::min(left.feather, half_width);
+  float right_width = std::min(right.feather, half_width);
+  float left_inverse = left_width > 0.0f ? 1.0f / left_width : 0.0f;
+  float right_inverse = right_width > 0.0f ? 1.0f / right_width : 0.0f;
+  float core_left = left.x + left_width;
+  float core_right = right.x - right_width;
+  if (paint.screen_inverse > 0.0f) {
+    core_left = std::max(core_left, paint.screen_left + row_mask / paint.screen_inverse);
+    core_right = std::min(core_right, paint.screen_right - row_mask / paint.screen_inverse);
+  }
+  if (paint.cap_x > 0.0f) core_left = std::max(core_left, (row_mask - cap_row) / paint.cap_x);
+  if (paint.cap_x < 0.0f) core_right = std::min(core_right, (row_mask - cap_row) / paint.cap_x);
+  int core_start = first_pixel(core_left, x0, x1);
+  int core_end = std::max(core_start, first_pixel(core_right, x0, x1));
+
+  bool horizontal_gradient = paint.color_count > 1 && paint.tx != 0.0f;
+  if (horizontal_gradient) {
+    faded_span<true>(destination, x0, core_start, paint, row_t, row_color, row_mask, cap_row,
+                     left.x, right.x, left_inverse, right_inverse);
+    uint32_t a = opacity(row_mask);
+    for (int x = core_start; x < core_end; ++x) {
+      destination[x] = over(destination[x], multiply(color_at(paint, row_t, x + 0.5f), a));
+    }
+    faded_span<true>(destination, core_end, x1, paint, row_t, row_color, row_mask, cap_row,
+                     left.x, right.x, left_inverse, right_inverse);
+  } else {
+    faded_span<false>(destination, x0, core_start, paint, row_t, row_color, row_mask, cap_row,
+                      left.x, right.x, left_inverse, right_inverse);
+    solid_span(destination + core_start, core_end - core_start, multiply(row_color, opacity(row_mask)));
+    faded_span<false>(destination, core_end, x1, paint, row_t, row_color, row_mask, cap_row,
+                      left.x, right.x, left_inverse, right_inverse);
+  }
+}
+
+bool finite_coordinate(float value) {
+  return std::isfinite(value) && std::abs(value) <= MAX_COORDINATE;
+}
+
+}  // namespace
+
+// pixels points at the TOP-LEFT pixel; row_stride is signed, in bytes. The
+// caller retains the writable premultiplied RGBA8 buffer until this returns.
+// xy is an even ribbon: near-left through far-left, then far-right through
+// near-right. Colors are straight RGBA packed little endian. Coordinates,
+// gradient, clip and all fade widths are logical pixels, before uniform scale.
+// Returns -1 for invalid arguments without drawing, otherwise 0.
+extern "C" int overlay_raster(uint8_t *pixels, int width, int height, int64_t row_stride,
+                              const float *xy, int count, const uint32_t *ramp, int ramp_count,
+                              float gradient_tx, float gradient_ty, float gradient_t0,
+                              float clip_x, float clip_y, float clip_w, float clip_h, float scale,
+                              float side_feather_px, float screen_entry_px, float bottom_fade_px, float cap_fade_px) {
+  if (pixels == nullptr || xy == nullptr || ramp == nullptr || width <= 0 || height <= 0 ||
+      width > MAX_DIMENSION || height > MAX_DIMENSION || count < 4 || count > MAX_POINTS || count % 2 != 0 ||
+      ramp_count < 1 || ramp_count > MAX_COLORS || row_stride == std::numeric_limits<int64_t>::min() ||
+      reinterpret_cast<uintptr_t>(pixels) % alignof(uint32_t) != 0 || row_stride % alignof(uint32_t) != 0) return -1;
+  int64_t absolute_stride = row_stride >= 0 ? row_stride : -row_stride;
+  if (absolute_stride < static_cast<int64_t>(width) * 4 ||
+      absolute_stride > std::numeric_limits<ptrdiff_t>::max() / height) return -1;
+  const float arguments[] = {gradient_tx, gradient_ty, gradient_t0, clip_x, clip_y, clip_w, clip_h, scale,
+                            side_feather_px, screen_entry_px, bottom_fade_px, cap_fade_px};
+  for (float value : arguments) if (!finite_coordinate(value)) return -1;
+  if (scale <= 0.0f || clip_w < 0.0f || clip_h < 0.0f || side_feather_px < 0.0f ||
+      screen_entry_px < 0.0f || bottom_fade_px < 0.0f || cap_fade_px < 0.0f) return -1;
+  const float scaled_arguments[] = {clip_x * scale, clip_y * scale, clip_w * scale, clip_h * scale,
+                                   side_feather_px * scale, screen_entry_px * scale, bottom_fade_px * scale, cap_fade_px * scale};
+  for (float value : scaled_arguments) if (!finite_coordinate(value)) return -1;
+
+  Point points[MAX_POINTS];
+  for (int i = 0; i < count; ++i) {
+    points[i] = {xy[2 * i] * scale, xy[2 * i + 1] * scale};
+    if (!finite_coordinate(points[i].x) || !finite_coordinate(points[i].y)) return -1;
+  }
+  // Match the UI's scaled scissor: truncate its origin, round its size up.
+  float raw_left = std::trunc(clip_x * scale);
+  float raw_top = std::trunc(clip_y * scale);
+  int clip_left = static_cast<int>(std::clamp(raw_left, 0.0f, static_cast<float>(width)));
+  int clip_top = static_cast<int>(std::clamp(raw_top, 0.0f, static_cast<float>(height)));
+  int clip_right = static_cast<int>(std::clamp(raw_left + std::ceil(clip_w * scale), 0.0f, static_cast<float>(width)));
+  int clip_bottom = static_cast<int>(std::clamp(raw_top + std::ceil(clip_h * scale), 0.0f, static_cast<float>(height)));
+  if (clip_left >= clip_right || clip_top >= clip_bottom) return 0;
+
+  Paint paint{};
+  for (int i = 0; i < ramp_count; ++i) paint.colors[i] = premultiply(ramp[i]);
+  paint.color_count = ramp_count;
+  paint.tx = gradient_tx / scale;
+  paint.ty = gradient_ty / scale;
+  paint.t0 = gradient_t0;
+  if (!std::isfinite(paint.tx) || !std::isfinite(paint.ty)) return -1;
+  paint.screen_left = clip_left;
+  paint.screen_right = clip_right;
+  float screen_width = std::min(screen_entry_px * scale, (clip_right - clip_left) * 0.5f);
+  paint.screen_inverse = screen_width > 0.0f ? 1.0f / screen_width : 0.0f;
+  paint.bottom = clip_bottom;
+  float bottom_width = std::min(bottom_fade_px * scale, static_cast<float>(clip_bottom - clip_top));
+  paint.bottom_inverse = bottom_width > 0.0f ? 1.0f / bottom_width : 0.0f;
+  paint.cap_offset = 1.0f;
+  if (cap_fade_px > 0.0f) {
+    Point near = {(points[0].x + points[count - 1].x) * 0.5f, (points[0].y + points[count - 1].y) * 0.5f};
+    float nx = points[0].y - points[count - 1].y;
+    float ny = points[count - 1].x - points[0].x;
+    float length = std::hypot(nx, ny);
+    if (length > 0.0f) {
+      float direction = 0.0f;
+      for (int i = 1; i < count / 2 && direction == 0.0f; ++i) {
+        float dx = (points[i].x + points[count - 1 - i].x) * 0.5f - near.x;
+        float dy = (points[i].y + points[count - 1 - i].y) * 0.5f - near.y;
+        direction = nx * dx + ny * dy;
+      }
+      if (direction != 0.0f) {
+        float factor = std::copysign(1.0f, direction) / (length * cap_fade_px * scale);
+        paint.cap_x = nx * factor;
+        paint.cap_y = ny * factor;
+        paint.cap_offset = -(near.x * paint.cap_x + near.y * paint.cap_y);
+      }
+    }
+  }
+  const float coefficients[] = {paint.screen_inverse, paint.bottom_inverse, paint.cap_x, paint.cap_y, paint.cap_offset};
+  for (float value : coefficients) if (!std::isfinite(value)) return -1;
+
+  Edge edges[MAX_POINTS];
+  int edge_count = 0;
+  int first_row = clip_bottom;
+  int last_row = clip_top;
+  for (int i = 0; i < count; ++i) {
+    Point p = points[i];
+    Point q = points[(i + 1) % count];
+    if (p.y == q.y) continue;
+    bool down = q.y > p.y;
+    Point top = down ? p : q;
+    Point bottom = down ? q : p;
+    float slope = (bottom.x - top.x) / (bottom.y - top.y);
+    if (!std::isfinite(slope)) return -1;
+    // The two caps retain their own longitudinal opacity, not side feathering.
+    bool side = i != count / 2 - 1 && i != count - 1;
+    float feather = side && side_feather_px > 0.0f ? side_feather_px * scale * std::hypot(1.0f, slope) : 0.0f;
+    if (!std::isfinite(feather)) return -1;
+    Edge edge{top.x, top.y, slope, feather, first_pixel(top.y, clip_top, clip_bottom),
+              first_pixel(bottom.y, clip_top, clip_bottom), down ? 1 : -1};
+    if (edge.first_row >= edge.end_row) continue;
+    first_row = std::min(first_row, edge.first_row);
+    last_row = std::max(last_row, edge.end_row);
+    edges[edge_count++] = edge;
+  }
+  if (edge_count == 0) return 0;
+  std::sort(edges, edges + edge_count, [](const Edge &a, const Edge &b) { return a.first_row < b.first_row; });
+
+  int active[MAX_POINTS];
+  int active_count = 0;
+  int next_edge = 0;
+  Crossing crossings[MAX_POINTS];
+  for (int y = first_row; y < last_row; ++y) {
+    int remaining = 0;
+    for (int i = 0; i < active_count; ++i) if (edges[active[i]].end_row > y) active[remaining++] = active[i];
+    active_count = remaining;
+    while (next_edge < edge_count && edges[next_edge].first_row == y) active[active_count++] = next_edge++;
+    for (int i = 0; i < active_count; ++i) {
+      const Edge &edge = edges[active[i]];
+      Crossing crossing{edge.x + (y + 0.5f - edge.y) * edge.dx_dy, edge.feather, edge.winding};
+      int j = i;
+      for (; j > 0 && crossings[j - 1].x > crossing.x; --j) crossings[j] = crossings[j - 1];
+      crossings[j] = crossing;
+    }
+    auto *destination = reinterpret_cast<uint32_t *>(pixels + static_cast<ptrdiff_t>(y) * row_stride);
+    int winding = 0;
+    int start = 0;
+    for (int i = 0; i < active_count; ++i) {
+      if (winding == 0) start = i;
+      winding += crossings[i].winding;
+      if (winding == 0) {
+        int x0 = first_pixel(crossings[start].x, clip_left, clip_right);
+        int x1 = first_pixel(crossings[i].x, clip_left, clip_right);
+        // Internal crossings in a self-overlapping ribbon are not its outline.
+        // Merge nonzero spans so they get neither a seam nor a second blend.
+        if (x0 < x1) fill_span(destination, x0, x1, y, crossings[start], crossings[i], paint);
+      }
+    }
+  }
+  return 0;
+}

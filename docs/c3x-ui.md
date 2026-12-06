@@ -28,6 +28,27 @@ The current upstream CPU camera renderer is retained, without the former EGL
 texture crossfade. Brief invalid inputs retain the current request; offroad resets
 it. The same framing policy applies to comma 4.
 
+The planned path fades in over 12% of the camera viewport height at its near
+start and bottom entry. This is longer than 10% of the full display height in
+the normal onroad layouts. Lane lines and road edges also fade at their near
+ends and where they enter the bottom or sides of the viewport. These are spatial
+opacity fades, with no time delay before a newly detected line appears.
+
+Path sides fade inward over the projected width of a nominal full-confidence
+lane stroke at the bottom of the viewport. The reference follows camera framing
+and does not shrink when lane confidence falls. Feather width is measured
+perpendicular to curved/slanted edges, capped at half a narrow span so the
+center remains visible. The path's original outer geometry and color gradient
+are preserved; the camera image, lead markers, and stop bars are not blurred.
+
+A small native rasterizer built by the normal UI SCons target applies these
+opacity bands during polygon filling. It writes directly into the existing
+framebuffer, keeps the constant-color interior fast, and does not construct
+triangle meshes, split at color stops, or copy the full screen. Source-only
+previews without the native library use the original polygon renderer. Device
+frame times must still be checked after installation; desktop benchmarks do
+not establish the overhead on the comma.
+
 The speed-limit sign displays the new posted limit without a separate warning
 countdown. Green pulsing follows the controller's actual speed adjustment and
 stops when that adjustment is cancelled or completed. A future preview stays
