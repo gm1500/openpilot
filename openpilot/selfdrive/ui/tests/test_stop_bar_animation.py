@@ -233,6 +233,7 @@ def test_renderer_preserves_current_marker_and_clears_before_calibration_early_r
   rect = model_renderer.rl.Rectangle(0., 0., 1920., 1080.)
 
   renderer._render(rect)
+  assert renderer.stop_label is draw.return_value
   assert draw.call_args.args[0] is marker
   assert draw.call_args.kwargs['path'] is renderer._path.raw_points
   assert draw.call_args.kwargs['projected_path'] is renderer._path.projected_points
@@ -266,6 +267,7 @@ def test_renderer_preserves_current_marker_and_clears_before_calibration_early_r
   renderer._render(rect)
   assert renderer._stop_bar.marker is None
   assert renderer._stop_bar.opacity == 0.
+  assert renderer.stop_label is None
   draw.assert_not_called()
   renderer._draw_path.assert_not_called()
 

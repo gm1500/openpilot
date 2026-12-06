@@ -6,13 +6,13 @@ from dataclasses import dataclass, field
 from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
-from openpilot.selfdrive.ui.onroad.lead_geometry import lead_bar_polygon, lead_fill_alpha
+from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, place_lead_bar, project_lead_bar
 from openpilot.selfdrive.ui.onroad.lane_policy_style import boundary_colors
 from openpilot.selfdrive.ui.onroad.overlay_style import ENTRY_FADE_FRACTION, PATH_START_FADE_FRACTION, nominal_lane_width
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
-from openpilot.selfdrive.ui.onroad.stop_bar import _flat_fan, _inset_quad, draw_stop_bar
+from openpilot.selfdrive.ui.onroad.stop_bar import StopBarLabel, _flat_fan, _inset_quad, draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import StopBarPresentation, stop_bar_fade_allowed
-from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.overlay import draw_overlay
 from openpilot.system.ui.lib.polygon import Gradient
 from openpilot.system.ui.widgets import Widget
@@ -54,6 +54,7 @@ class ModelRenderer(Widget):
     self._path_offset_z = HEIGHT_INIT[0]
     self._model_stop = ModelStop(Params().get("ModelStopFrontOffset", return_default=True))
     self._stop_bar = StopBarPresentation(1 / gui_app.target_fps)
+    self.stop_label: StopBarLabel | None = None
 
     # Initialize ModelPoints objects
     self._path = ModelPoints()
@@ -81,6 +82,7 @@ class ModelRenderer(Widget):
     return np.zeros(2, dtype=np.float32)
 
   def _render(self, rect: rl.Rectangle):
+    self.stop_label = None
     sm = ui_state.sm
     now = time.monotonic()
     self._model_stop.update(sm, ui_state.started_frame, now)
@@ -126,7 +128,7 @@ class ModelRenderer(Widget):
 
       self._update_model(lead_one, path_x_array)
       if render_lead_indicator:
-        self._update_leads(radar_state, path_x_array)
+        self._update_leads(radar_state)
       self._transform_dirty = False
 
     # Draw elements
@@ -134,9 +136,9 @@ class ModelRenderer(Widget):
     self._draw_path()
 
     if self._stop_bar.marker is not None and calibrated:
-      draw_stop_bar(self._stop_bar.marker, sm['carState'].vEgo, self._path_offset_z, self._project_stop_point,
-                    rect, gui_app.font(FontWeight.BOLD), ui_state.is_metric, path=self._path.raw_points,
-                    projected_path=self._path.projected_points, opacity=self._stop_bar.opacity)
+      self.stop_label = draw_stop_bar(self._stop_bar.marker, sm['carState'].vEgo, self._path_offset_z, self._project_stop_point,
+                                      rect, ui_state.is_metric, path=self._path.raw_points,
+                                      projected_path=self._path.projected_points, opacity=self._stop_bar.opacity)
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()
@@ -155,23 +157,20 @@ class ModelRenderer(Widget):
     self._road_edge_stds = np.array(model.roadEdgeStds, dtype=np.float32)
     self._acceleration_x = np.array(model.acceleration.x, dtype=np.float32)
 
-  def _update_leads(self, radar_state, path_x_array):
-    """Update positions of lead vehicles"""
+  def _update_leads(self, radar_state):
     self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
-    leads = [radar_state.leadOne, radar_state.leadTwo]
-
-    for i, lead_data in enumerate(leads):
-      if lead_data and lead_data.present:
-        d_rel, y_rel, v_rel = lead_data.dRel, lead_data.yRel, lead_data.vRel
-        idx = self._get_path_length_idx(path_x_array, d_rel)
-
-        # Get z-coordinate from path at the lead vehicle position
-        z = self._path.raw_points[idx, 2] if idx < len(self._path.raw_points) else 0.0
-        point = self._map_to_screen(d_rel, -y_rel, z + self._path_offset_z)
-        if point:
-          sides = [self._project_stop_point(d_rel, -y_rel + offset, z + self._path_offset_z) for offset in (-.9, .9)]
-          width = abs(sides[1][0] - sides[0][0]) if all(p is not None for p in sides) else 0.
-          self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect, width)
+    rect = self._rect
+    scale = min(rect.width / 1080., rect.height / 540.)
+    for i, lead in enumerate((radar_state.leadOne, radar_state.leadTwo)):
+      if lead and lead.present:
+        # Bumper-relative range intentionally puts the far edge on our side of the vehicle.
+        projected = project_lead_bar(self._path.raw_points, lead.dRel, lead.yRel, self._path_offset_z,
+                                     self._car_space_transform, scale=scale)
+        bar = place_lead_bar(projected, (rect.x, rect.y, rect.width, rect.height), self._path.projected_points, CLIP_MARGIN)
+        if bar is not None:
+          alpha = lead_fill_alpha(lead.dRel, lead.vRel)
+          fill = _flat_fan(_inset_quad(bar, 2. * scale)) if alpha else []
+          self._lead_vehicles[i] = LeadVehicle(outline=_flat_fan(bar), fill=fill, fill_alpha=alpha)
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""
@@ -245,15 +244,6 @@ class ModelRenderer(Widget):
       stops=gradient_stops,
     )
 
-  def _update_lead_vehicle(self, d_rel, v_rel, point, rect, fallback_width):
-    bar = lead_bar_polygon(point, (rect.x, rect.y, rect.width, rect.height),
-                           self._path.projected_points, fallback_width)
-    if bar is None:
-      return LeadVehicle()
-    scale = min(rect.width / 1080., rect.height / 540.)
-    return LeadVehicle(outline=_flat_fan(bar), fill=_flat_fan(_inset_quad(bar, 2. * scale)),
-                       fill_alpha=lead_fill_alpha(d_rel, v_rel))
-
   def _draw_lane_lines(self):
     """Draw lane lines and road edges"""
     sm = ui_state.sm
@@ -325,22 +315,6 @@ class ModelRenderer(Widget):
       return 0
     indices = np.where(pos_x_array <= path_distance)[0]
     return indices[-1] if indices.size > 0 else 0
-
-  def _map_to_screen(self, in_x, in_y, in_z):
-    """Project a point in car space to screen space"""
-    input_pt = np.array([in_x, in_y, in_z])
-    pt = self._car_space_transform @ input_pt
-
-    if abs(pt[2]) < 1e-6:
-      return None
-
-    x, y = pt[0] / pt[2], pt[1] / pt[2]
-
-    clip = self._clip_region
-    if not (clip.x <= x <= clip.x + clip.width and clip.y <= y <= clip.y + clip.height):
-      return None
-
-    return (x, y)
 
   def _project_stop_point(self, x, y, z):
     # Stop bars retain the normal lead's edge clamping even when the road point

@@ -381,14 +381,19 @@ class TestStopBar(unittest.TestCase):
     np.testing.assert_allclose(actual_direction / np.linalg.norm(actual_direction), direction / np.linalg.norm(direction))
     self.assertEqual(marker.distance, 200.)  # published range never becomes a geometry estimate
 
-  def test_ground_bar_follows_camera_roll(self):
-    marker = StopMarker((30., 0., 0.), 0., 28.48)
-    def project_roll(x, y, z):
-      px, py = self.project(x, y, z)
-      return px, py + .1 * (px - 1080)
-    points, docked = stop_bar_geometry(marker, 1.5, project_roll, self.rect)
-    self.assertFalse(docked)
-    self.assertAlmostEqual(points[1, 1] - points[0, 1], .1 * (points[1, 0] - points[0, 0]))
+  def test_stop_edges_remain_level_at_distance_and_through_the_bottom_dock(self):
+    for roll in (-.15, .1):
+      def project_roll(x, y, z, roll=roll):
+        px, py = self.project(x, y, z)
+        return px, py + roll * (px - 1080)
+      for distance in (60., 10., 3., 1.52):
+        for trajectory_only in (False, True):
+          marker = StopMarker((distance, 0., 0.), 0., distance - 1.52, trajectory_only=trajectory_only)
+          points, docked = stop_bar_geometry(marker, 1.5, project_roll, self.rect)
+          self.assertEqual(points[1, 1], points[0, 1])
+          self.assertEqual(points[2, 1], points[3, 1])
+          self.assertGreater(points[2, 1], points[0, 1])
+          self.assertEqual(docked, distance == 1.52)
 
   def test_both_marker_styles_match_the_drawn_path_at_each_displayed_row(self):
     polygon = np.array([(400., 1000.), (900., 400.), (1100., 400.), (1700., 1000.)])
@@ -476,12 +481,14 @@ class TestStopBar(unittest.TestCase):
     with patch.dict(sys.modules, {'openpilot.system.ui.lib.text_measure': NS(measure_text_cached=lambda *args: NS(x=240., y=30.))}), \
          patch.object(rl, 'draw_triangle_fan') as polygon, patch.object(rl, 'draw_rectangle_rounded'), \
          patch.object(rl, 'draw_text_ex') as text:
-      draw_stop_bar(marker, 4., 1.5, self.project, self.rect, None, True)
+      label = draw_stop_bar(marker, 4., 1.5, self.project, self.rect, True)
+      text.assert_not_called()
+      label.draw(self.rect, None)
       self.assertEqual(polygon.call_count, 2)
       for call in polygon.call_args_list:
         self.assertEqual(call.args[2].a, 255)
       self.assertEqual(text.call_args.args[1], 'STOP TARGET  20.0 m')
-      draw_stop_bar(marker, 4., 1.5, self.project, self.rect, None, False)
+      draw_stop_bar(marker, 4., 1.5, self.project, self.rect, False).draw(self.rect, None)
       self.assertEqual(text.call_args.args[1], 'STOP TARGET  65.6 ft')
 
   def test_trajectory_bar_is_path_wide_green_with_the_same_profile_and_thickness(self):
@@ -492,7 +499,7 @@ class TestStopBar(unittest.TestCase):
       np.testing.assert_array_equal(points, full)
       with patch.dict(sys.modules, {'openpilot.system.ui.lib.text_measure': NS(measure_text_cached=lambda *args: NS(x=240., y=30.))}), \
            patch.object(rl, 'draw_triangle_fan') as polygon, patch.object(rl, 'draw_rectangle_rounded'), patch.object(rl, 'draw_text_ex'):
-        draw_stop_bar(marker, 8., 1.5, self.project, self.rect, None, True)
+        draw_stop_bar(marker, 8., 1.5, self.project, self.rect, True)
         self.assertEqual(polygon.call_count, int(position is not None))
         if position is not None:
           color = polygon.call_args.args[2]
@@ -503,12 +510,12 @@ class TestStopBar(unittest.TestCase):
     with patch.dict(sys.modules, {'openpilot.system.ui.lib.text_measure': NS(measure_text_cached=lambda *args: NS(x=240., y=30.))}), \
          patch.object(rl, 'draw_triangle_fan') as polygon, patch.object(rl, 'draw_rectangle_rounded') as background, \
          patch.object(rl, 'draw_text_ex') as text:
-      draw_stop_bar(marker, 8., 1.5, self.project, self.rect, None, True)
+      draw_stop_bar(marker, 8., 1.5, self.project, self.rect, True).draw(self.rect, None)
       self.assertEqual(polygon.call_args.args[2].a, 128)
       self.assertEqual(text.call_args.args[-1].a, 128)
       self.assertEqual(background.call_args.args[-1].a, 95)
       polygon.reset_mock()
-      draw_stop_bar(marker, 8., 1.5, lambda *p: None, self.rect, None, True)
+      self.assertIsNone(draw_stop_bar(marker, 8., 1.5, lambda *p: None, self.rect, True))
       self.assertEqual(polygon.call_count, 0)
 
   def test_flat_bar_fans_face_the_camera_with_either_input_winding(self):

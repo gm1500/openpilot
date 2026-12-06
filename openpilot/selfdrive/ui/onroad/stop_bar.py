@@ -1,5 +1,7 @@
 """Path-wide ground bars with Batmobile's approach and stop/hold colours."""
 import math
+from dataclasses import dataclass
+
 import numpy as np
 
 from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha
@@ -54,20 +56,23 @@ def stop_bar_geometry(marker, camera_height, project, rect, *, path=None, projec
     if bounds is not None:
       points[[0, 3], 0], points[[1, 2], 0] = bounds
 
+  # Keep the transverse edges level on the display, including on a banked road.
+  # Their midpoints retain the projected depth and lateral motion of the stop.
+  points[:2, 1] = points[:2, 1].mean()
+  points[2:, 1] = points[2:, 1].mean()
+
   # Retain the close/held-stop dock when the target leaves the camera view.
   low = np.array([rect.x + 16 * scale, rect.y + 16 * scale])
   high = np.array([rect.x + rect.width - 16 * scale, rect.y + rect.height - 60 * scale])
   shift = np.maximum(low - points.min(axis=0), 0.) + np.minimum(high - points.max(axis=0), 0.)
   points += shift
   docked |= bool(np.any(shift))
-  # Width is sampled after the visual clamp, not at the original model depth.
-  # Sampling each corner preserves the projected bar's roll and thickness.
-  for index, side in enumerate((0, 1, 1, 0)):
-    bounds = path_bounds_at_y(projected_path, points[index, 1])
-    if bounds is None and docked:
-      bounds = nearest_path_bounds_at_y(projected_path, points[index, 1])
+  # At the displayed rows, each edge spans the full width of the visible path.
+  bounds_at_y = nearest_path_bounds_at_y if docked else path_bounds_at_y
+  for left, right in ((0, 1), (3, 2)):
+    bounds = bounds_at_y(projected_path, points[left, 1])
     if bounds is not None:
-      points[index, 0] = np.clip(bounds[side], low[0], high[0])
+      points[[left, right], 0] = np.clip(bounds, low[0], high[0])
   return points, docked
 
 
@@ -100,9 +105,31 @@ def _inset_quad(points, amount):
   return np.asarray(inner)
 
 
-def draw_stop_bar(marker, speed, camera_height, project, rect, font, metric, *, path=None, projected_path=None, opacity=None):
+@dataclass(frozen=True)
+class StopBarLabel:
+  text: str
+  center_x: float
+  bottom_y: float
+  opacity: int
+
+  def draw(self, rect, font):
+    import raylib_nb as rl
+    from openpilot.system.ui.lib.text_measure import measure_text_cached
+
+    scale = min(rect.width / 1080., rect.height / 540.)
+    font_size = 22 * scale
+    bounds = measure_text_cached(font, self.text, font_size)
+    font_size *= min(1., (rect.width - 40 * scale) / max(bounds.x, 1.))
+    bounds = measure_text_cached(font, self.text, font_size)
+    width, height = bounds.x + 20 * scale, bounds.y + 12 * scale
+    x = np.clip(self.center_x - width / 2, rect.x + 8 * scale, rect.x + rect.width - width - 8 * scale)
+    y = min(self.bottom_y + 8 * scale, rect.y + rect.height - height - 8 * scale)
+    rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .2, 8, rl.Color(0, 0, 0, round(190 * self.opacity / 255)))
+    rl.draw_text_ex(font, self.text, rl.Vector2(x + 10 * scale, y + 6 * scale), font_size, 0, rl.Color(255, 255, 255, self.opacity))
+
+
+def draw_stop_bar(marker, speed, camera_height, project, rect, metric, *, path=None, projected_path=None, opacity=None) -> StopBarLabel | None:
   import raylib_nb as rl
-  from openpilot.system.ui.lib.text_measure import measure_text_cached
 
   points, docked = stop_bar_geometry(marker, camera_height, project, rect, path=path, projected_path=projected_path)
   if marker.trajectory_only and docked:
@@ -126,12 +153,4 @@ def draw_stop_bar(marker, speed, camera_height, project, rect, font, metric, *, 
 
   suffix = '  BRAKE HOLD' if marker.held else '  OFF SCREEN' if docked and not marker.standstill else ''
   label = f'{marker.label}  {distance_label(marker, metric)}{suffix}'
-  font_size = 22 * scale
-  bounds = measure_text_cached(font, label, font_size)
-  font_size *= min(1., (rect.width - 40 * scale) / max(bounds.x, 1.))
-  bounds = measure_text_cached(font, label, font_size)
-  width, height = bounds.x + 20 * scale, bounds.y + 12 * scale
-  x = np.clip(points[:, 0].mean() - width / 2, rect.x + 8 * scale, rect.x + rect.width - width - 8 * scale)
-  y = min(points[:, 1].max() + 8 * scale, rect.y + rect.height - height - 8 * scale)
-  rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .2, 8, rl.Color(0, 0, 0, round(190 * opacity / 255)))
-  rl.draw_text_ex(font, label, rl.Vector2(x + 10 * scale, y + 6 * scale), font_size, 0, rl.Color(255, 255, 255, opacity))
+  return StopBarLabel(label, float(points[:, 0].mean()), float(points[:, 1].max()), opacity)
