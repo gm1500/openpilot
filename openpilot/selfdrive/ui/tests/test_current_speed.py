@@ -21,6 +21,7 @@ def readout(monkeypatch, tmp_path):
   monkeypatch.setattr(hud.gui_app, '_mouse_events', [])
   monkeypatch.setattr(hud, 'measure_text_cached', lambda _, s, size: rl.Vector2(len(s) * 110 if s.isdigit() else 120, round(size * 1.242)))
   monkeypatch.setattr(road.CameraView, '_render', Mock())
+  monkeypatch.setattr(road, 'draw_hood_fade', Mock())
   for draw in ('begin_scissor_mode', 'end_scissor_mode', 'draw_rectangle_gradient_v'):
     monkeypatch.setattr(rl, draw, Mock())
   outline = Mock()

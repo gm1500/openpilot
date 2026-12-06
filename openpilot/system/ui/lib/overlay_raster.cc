@@ -23,6 +23,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 
 namespace {
@@ -211,7 +212,59 @@ bool finite_coordinate(float value) {
   return std::isfinite(value) && std::abs(value) <= MAX_COORDINATE;
 }
 
+bool valid_framebuffer(const uint8_t *pixels, int width, int height, int64_t stride) {
+  if (pixels == nullptr || width <= 0 || height <= 0 || width > MAX_DIMENSION || height > MAX_DIMENSION ||
+      stride == std::numeric_limits<int64_t>::min()) return false;
+  const int64_t row_bytes = stride >= 0 ? stride : -stride;
+  return row_bytes >= static_cast<int64_t>(width) * 4 && row_bytes <= std::numeric_limits<ptrdiff_t>::max() / height;
+}
+
+// Black source-over scales RGB by the uncovered fraction. Complementing A before
+// and after the same multiply produces A_src + A_dst * (1 - A_src), including
+// the same rounded division by 255 as over(). Eight lanes cover two RGBA pixels.
+void black_span(uint8_t *pixels, int count, uint32_t alpha) {
+  using Bytes8 = uint8_t __attribute__((vector_size(8)));
+  using Words8 = uint16_t __attribute__((vector_size(16)));
+  constexpr Bytes8 alpha_mask = {0, 0, 0, 255, 0, 0, 0, 255};
+  const uint16_t gain = 255 - alpha;
+  while (count >= 2) {
+    Bytes8 packed;
+    std::memcpy(&packed, pixels, sizeof(packed));
+    Words8 channels = __builtin_convertvector(packed ^ alpha_mask, Words8);
+    Words8 product = channels * gain + static_cast<uint16_t>(128);
+    packed = __builtin_convertvector((product + (product >> 8)) >> 8, Bytes8) ^ alpha_mask;
+    std::memcpy(pixels, &packed, sizeof(packed));
+    pixels += sizeof(packed);
+    count -= 2;
+  }
+  if (count) {
+    uint32_t pixel;
+    std::memcpy(&pixel, pixels, sizeof(pixel));
+    pixel = over(pixel, alpha << 24);
+    std::memcpy(pixels, &pixel, sizeof(pixel));
+  }
+}
+
 }  // namespace
+
+// Optional entry point in the overlay library. The supplied buffer bounds are
+// the clip; the gradient coordinates are physical pixels relative to its top left.
+extern "C" int hood_fade(uint8_t *pixels, int width, int height, int64_t row_stride,
+                         float x, float y, float w, float h, int bottom_alpha) {
+  if (!valid_framebuffer(pixels, width, height, row_stride) || bottom_alpha < 0 || bottom_alpha > 255 ||
+      !finite_coordinate(x) || !finite_coordinate(y) || !finite_coordinate(w) || !finite_coordinate(h) ||
+      w < 0 || h < 0) return -1;
+  const int left = first_pixel(x, 0, width), right = first_pixel(x + w, 0, width);
+  const int top = first_pixel(y, 0, height), bottom = first_pixel(y + h, 0, height);
+  if (right <= left || bottom <= top || bottom_alpha == 0) return 0;
+  for (int row = top; row < bottom; ++row) {
+    // Raylib quantizes the pixel-center interpolation fraction to a byte first.
+    uint32_t fraction = opacity((row + 0.5f - y) / h);
+    uint32_t alpha = (fraction * bottom_alpha + 127) / 255;
+    if (alpha != 0) black_span(pixels + row * row_stride + 4 * left, right - left, alpha);
+  }
+  return 0;
+}
 
 // Check this before setting ctypes argument types: older libraries have no
 // version export and accept one fewer float, so must not use the new call.
@@ -231,13 +284,9 @@ extern "C" int overlay_raster(uint8_t *pixels, int width, int height, int64_t ro
                               float clip_x, float clip_y, float clip_w, float clip_h, float scale,
                               float side_feather_px, float screen_entry_px, float bottom_fade_px, float cap_fade_px,
                               float end_fade_px) {
-  if (pixels == nullptr || xy == nullptr || ramp == nullptr || width <= 0 || height <= 0 ||
-      width > MAX_DIMENSION || height > MAX_DIMENSION || count < 4 || count > MAX_POINTS || count % 2 != 0 ||
-      ramp_count < 1 || ramp_count > MAX_COLORS || row_stride == std::numeric_limits<int64_t>::min() ||
+  if (!valid_framebuffer(pixels, width, height, row_stride) || xy == nullptr || ramp == nullptr ||
+      count < 4 || count > MAX_POINTS || count % 2 != 0 || ramp_count < 1 || ramp_count > MAX_COLORS ||
       reinterpret_cast<uintptr_t>(pixels) % alignof(uint32_t) != 0 || row_stride % alignof(uint32_t) != 0) return -1;
-  int64_t absolute_stride = row_stride >= 0 ? row_stride : -row_stride;
-  if (absolute_stride < static_cast<int64_t>(width) * 4 ||
-      absolute_stride > std::numeric_limits<ptrdiff_t>::max() / height) return -1;
   const float arguments[] = {gradient_tx, gradient_ty, gradient_t0, clip_x, clip_y, clip_w, clip_h, scale,
                             side_feather_px, screen_entry_px, bottom_fade_px, cap_fade_px, end_fade_px};
   for (float value : arguments) if (!finite_coordinate(value)) return -1;

@@ -13,6 +13,7 @@ from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.onroad.camera_zoom import CameraZoom, camera_inputs_valid
 from openpilot.selfdrive.ui.onroad.border_indicators import draw_border_indicators
 from openpilot.system.ui.lib.application import FontWeight, gui_app
+from openpilot.system.ui.lib.overlay import draw_hood_fade
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 
@@ -21,7 +22,6 @@ CALIBRATED = log.ExtrinsicsCalibration.Status.calibrated
 NARROW_ROAD_CAM = VisionStreamType.VISION_STREAM_NARROW_ROAD
 WIDE_CAM = VisionStreamType.VISION_STREAM_WIDE_ROAD
 DEFAULT_DEVICE_CAMERA = DEVICE_CAMERAS["tici", "ar0231"]
-HOOD_FADE_BOTTOM = rl.Color(0, 0, 0, 232)  # opacity at bottom center of comma four's fade
 
 BORDER_COLORS = {
   UIStatus.DISENGAGED: rl.Color(0x12, 0x28, 0x39, 0xFF),  # Blue for disengaged state
@@ -80,9 +80,7 @@ class AugmentedRoadView(CameraView):
 
     # Fade the camera and road geometry together, leaving HUD text at full contrast.
     self.model_renderer.render(self._content_rect)
-    fade_height = round(self._content_rect.height / 4)
-    rl.draw_rectangle_gradient_v(int(self._content_rect.x), int(self._content_rect.y + self._content_rect.height) - fade_height,
-                                 int(self._content_rect.width), fade_height, rl.BLANK, HOOD_FADE_BOTTOM)
+    draw_hood_fade(self._content_rect)
     if self.model_renderer.stop_label is not None:
       self.model_renderer.stop_label.draw(self._content_rect, gui_app.font(FontWeight.BOLD))
     self._hud_renderer.render(self._content_rect)
