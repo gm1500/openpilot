@@ -28,6 +28,27 @@ The current upstream CPU camera renderer is retained, without the former EGL
 texture crossfade. Brief invalid inputs retain the current request; offroad resets
 it. The same framing policy applies to comma 4.
 
+The planned path fades over 12% of the camera viewport height at both its near
+start and far end, including its bottom entry. This is longer than 10% of the full display height in
+the normal onroad layouts. Lane lines and road edges also fade at their near
+ends and where they enter the bottom or sides of the viewport. These are spatial
+opacity fades, with no time delay before a newly detected line appears.
+
+Path sides fade inward over the projected width of a nominal full-confidence
+lane stroke at the bottom of the viewport. The reference follows camera framing
+and does not shrink when lane confidence falls. Feather width is measured
+perpendicular to curved/slanted edges, capped at half a narrow span so the
+center remains visible. The path's original outer geometry and color gradient
+are preserved; the camera image, lead markers, and stop bars are not blurred.
+
+A small native rasterizer built by the normal UI SCons target applies these
+opacity bands during polygon filling. It writes directly into the existing
+framebuffer, keeps the constant-color interior fast, and does not construct
+triangle meshes, split at color stops, or copy the full screen. Source-only
+previews without the native library use the original polygon renderer. Device
+frame times must still be checked after installation; desktop benchmarks do
+not establish the overhead on the comma.
+
 The speed-limit sign displays the new posted limit without a separate warning
 countdown. Green pulsing follows the controller's actual speed adjustment and
 stops when that adjustment is cancelled or completed. A future preview stays
@@ -80,13 +101,15 @@ wrapping slightly onto top and bottom with short faded ends. Signaling toward an
 occupied side flashes its bracket red at 2 Hz. Feedback also works in manual drive
 and is drawn over the on-road content.
 
-Real-lead triangles retain their top profile with broader rounding at both side
-corners. Virtual stops adapt mici's lane-wide, flat ground-plane bar, including
-perspective, curved-road geometry, 0.2-second lane-edge easing, 0.1-second
-visibility fade, and 0.25-second engagement brightness transition. Confident
-inner lane lines define the width; otherwise the display uses a 3.6 m fallback.
-The green approach cue and yellow-to-red confirmed/held cue retain Batmobile's
-colours, distance readout, near-stop dock and brake-hold label.
+Real leads use flat bars, retaining each vehicle's lateral position and the
+yellow-to-red distance/closing-speed cue. Their width matches the displayed path
+at the bar's screen row; leads beyond the shortened path use the same projected
+1.8 m width. Virtual stops match the path's left and right edges at their actual
+displayed rows, including after the near-stop dock moves them. Both the green
+approach and yellow-to-red confirmed/held bars use this geometry, without lane
+confidence or lane-width easing. Perspective, curved-road geometry, the
+0.1-second visibility fade, 0.25-second engagement brightness transition,
+distance readout and brake-hold label are retained.
 
 The display consumes the existing ModelStop marker without another longitudinal
 filter or a replacement stop-distance estimate. The current model/target

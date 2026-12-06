@@ -3,6 +3,11 @@ from pathlib import Path
 
 Import('env', 'arch', 'common')
 
+# On-road CPU overlays use the framebuffer directly through a small C ABI;
+# this builds with openpilot and does not require a custom raylib wheel.
+env.SharedLibrary('#openpilot/system/ui/lib/overlay_raster',
+                  '#openpilot/system/ui/lib/overlay_raster.cc', LIBS=[])
+
 if GetOption('installers') and arch == "comma_arm64":
   # build installers
   raylib_dir = Path(importlib.util.find_spec("raylib").submodule_search_locations[0]) / "install"

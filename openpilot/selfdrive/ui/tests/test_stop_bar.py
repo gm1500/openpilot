@@ -350,7 +350,7 @@ class TestStopBar(unittest.TestCase):
   def project(x, y, z):
     return (1080 + 900 * y / x, 400 + 900 * z / x) if x > 0 else None
 
-  def test_lane_wide_bar_tracks_exact_stop_point_and_camera_perspective(self):
+  def test_path_width_fallback_tracks_exact_stop_point_and_camera_perspective(self):
     scale = min(self.rect.width / 1080., self.rect.height / 540.)
     for distance, yaw in ((20., 0.), (60., 0.), (20., .4), (20., -.4)):
       x = distance + 1.52
@@ -358,7 +358,7 @@ class TestStopBar(unittest.TestCase):
       points, docked = stop_bar_geometry(marker, 1.5, self.project, self.rect)
       self.assertFalse(docked)
       np.testing.assert_allclose(points[:2].mean(axis=0), self.project(x, 0., 1.5))
-      self.assertAlmostEqual(points[1, 0] - points[0, 0], 900 * 3.6 / x)
+      self.assertAlmostEqual(points[1, 0] - points[0, 0], 900 * 1.8 / x)
       self.assertEqual(points[0, 1], points[1, 1])
       self.assertEqual(points[2, 1], points[3, 1])
       center_depth = np.linalg.norm(points[[2, 3]].mean(axis=0) - points[:2].mean(axis=0))
@@ -371,11 +371,11 @@ class TestStopBar(unittest.TestCase):
   def test_curved_path_controls_near_edge_without_moving_target_anchor(self):
     marker = StopMarker((30., 3., .2), .2, 200.)
     path = np.array([(0., 0., 0.), (24., 1., .1), (30., 3., .2), (60., 10., .3)])
-    points, docked = stop_bar_geometry(marker, 1.5, self.project, self.rect, path=path, edges=(-1.6, 2.))
+    points, docked = stop_bar_geometry(marker, 1.5, self.project, self.rect, path=path)
     self.assertFalse(docked)
-    np.testing.assert_allclose(points[0], self.project(30., 1.4, 1.7))
-    np.testing.assert_allclose(points[1], self.project(30., 5., 1.7))
-    near_center = np.mean([self.project(24., -.6, 1.6), self.project(24., 3., 1.6)], axis=0)
+    np.testing.assert_allclose(points[0], self.project(30., 2.1, 1.7))
+    np.testing.assert_allclose(points[1], self.project(30., 3.9, 1.7))
+    near_center = np.mean([self.project(24., .1, 1.6), self.project(24., 1.9, 1.6)], axis=0)
     direction = near_center - points[:2].mean(axis=0)
     actual_direction = points[[3, 2]].mean(axis=0) - points[:2].mean(axis=0)
     np.testing.assert_allclose(actual_direction / np.linalg.norm(actual_direction), direction / np.linalg.norm(direction))
@@ -389,6 +389,54 @@ class TestStopBar(unittest.TestCase):
     points, docked = stop_bar_geometry(marker, 1.5, project_roll, self.rect)
     self.assertFalse(docked)
     self.assertAlmostEqual(points[1, 1] - points[0, 1], .1 * (points[1, 0] - points[0, 0]))
+
+  def test_both_marker_styles_match_the_drawn_path_at_each_displayed_row(self):
+    polygon = np.array([(400., 1000.), (900., 400.), (1100., 400.), (1700., 1000.)])
+    for trajectory_only in (False, True):
+      for rolled in (False, True):
+        marker = StopMarker((30., 0., 0.), 0., 28.48, trajectory_only=trajectory_only)
+        def project(x, y, z, rolled=rolled):
+          px, py = self.project(x, y, z)
+          return px, py + (.1 * (px - 1080) if rolled else 0.)
+        fallback, _ = stop_bar_geometry(marker, 1.5, project, self.rect)
+        points, docked = stop_bar_geometry(marker, 1.5, project, self.rect, projected_path=polygon)
+        self.assertFalse(docked)
+        np.testing.assert_array_equal(points[:, 1], fallback[:, 1])
+        for index, left in enumerate((True, False, False, True)):
+          y = points[index, 1]
+          expected = 900. - (y - 400.) * 500. / 600. if left else 1100. + y - 400.
+          self.assertAlmostEqual(points[index, 0], expected)
+        self.assertEqual(marker.position, (30., 0., 0.))
+        self.assertEqual(marker.distance, 28.48)
+
+  def test_clipped_and_held_bars_sample_path_width_after_vertical_clamping(self):
+    polygon = np.array([(400., 1000.), (900., 400.), (1100., 400.), (1700., 1000.)])
+    for position in ((1.52, 0., 0.), None):
+      marker = StopMarker(position, 0., 0., True, 'STOP TARGET', held=True)
+      points, docked = stop_bar_geometry(marker, 1.5, self.project, self.rect, projected_path=polygon)
+      self.assertTrue(docked)
+      for index, left in enumerate((True, False, False, True)):
+        y = points[index, 1]
+        expected = 900. - (y - 400.) * 500. / 600. if left else 1100. + y - 400.
+        self.assertAlmostEqual(points[index, 0], expected)
+      self.assertEqual(marker.position, position)
+      self.assertTrue(marker.held)
+
+  def test_dock_uses_nearest_visible_path_section_when_projection_ends_above_it(self):
+    polygon = np.array([(700., 800.), (900., 400.), (1100., 400.), (1400., 800.)])
+    marker = StopMarker(None, 0., None, True, 'STOP TARGET', held=True)
+    points, docked = stop_bar_geometry(marker, 1.5, self.project, self.rect, projected_path=polygon)
+    self.assertTrue(docked)
+    np.testing.assert_array_equal(points[:, 0], (700., 1400., 1400., 700.))
+
+  def test_target_beyond_visible_path_keeps_position_and_planned_path_width_fallback(self):
+    marker = StopMarker((61.52, 0., 0.), 0., 60.)
+    truncated = np.array([(500., 1000.), (900., 500.), (1200., 500.), (1600., 1000.)])
+    expected, expected_docked = stop_bar_geometry(marker, 1.5, self.project, self.rect)
+    points, docked = stop_bar_geometry(marker, 1.5, self.project, self.rect, projected_path=truncated)
+    np.testing.assert_array_equal(points, expected)
+    self.assertEqual(docked, expected_docked)
+    self.assertEqual(marker.distance, 60.)
 
   def test_red_fill_stays_inside_rotated_or_skewed_yellow_outline(self):
     for points in (np.array([(30., 100.), (300., 70.), (302., 77.), (27., 107.)]),
@@ -417,7 +465,7 @@ class TestStopBar(unittest.TestCase):
     points, docked = stop_bar_geometry(unknown, 1.5, self.project, self.rect)
     self.assertTrue(docked)
     self.assertTrue(np.all(np.isfinite(points)))
-    self.assertAlmostEqual(np.ptp(points[:, 0]), 450.)
+    self.assertAlmostEqual(np.ptp(points[:, 0]), 900 * 1.8)
     self.assertAlmostEqual(np.ptp(points[:, 1]), 10 * min(self.rect.width / 1080., self.rect.height / 540.))
 
   def test_regular_lead_color_response_and_opaque_bar_fill(self):
@@ -436,7 +484,7 @@ class TestStopBar(unittest.TestCase):
       draw_stop_bar(marker, 4., 1.5, self.project, self.rect, None, False)
       self.assertEqual(text.call_args.args[1], 'STOP TARGET  65.6 ft')
 
-  def test_trajectory_bar_is_lane_wide_green_with_the_same_profile_and_thickness(self):
+  def test_trajectory_bar_is_path_wide_green_with_the_same_profile_and_thickness(self):
     for position in ((21.52, 0., 0.), None):
       marker = StopMarker(position, 0., 20., label='STOP TARGET', trajectory_only=True)
       points, _ = stop_bar_geometry(marker, 1.5, self.project, self.rect)
