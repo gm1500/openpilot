@@ -17,6 +17,7 @@ from jeepney.low_level import MessageType
 from jeepney.wrappers import Properties
 
 from openpilot.common.swaglog import cloudlog
+from openpilot.system.ui.lib.auto_tethering import AutoTethering, TetheringAction, TetheringState
 from openpilot.system.ui.lib.networkmanager import (NM, NM_WIRELESS_IFACE, NM_802_11_AP_SEC_PAIR_WEP40,
                                                     NM_802_11_AP_SEC_PAIR_WEP104, NM_802_11_AP_SEC_GROUP_WEP40,
                                                     NM_802_11_AP_SEC_GROUP_WEP104, NM_802_11_AP_SEC_KEY_MGMT_PSK,
@@ -156,7 +157,7 @@ class WifiState:
 
 
 class WifiManager:
-  def __init__(self):
+  def __init__(self, *, auto_tethering: bool = False):
     self._networks: list[Network] = []  # an unsorted list of available Networks. a Network can be comprised of multiple APs
     self._active = True  # used to not run when not in settings
     self._exit = False
@@ -183,6 +184,13 @@ class WifiManager:
     self._current_network_metered: MeteredType = MeteredType.UNKNOWN
     self._tethering_password: str = ""
     self._ipv4_forward = False
+    self._auto_params = Params() if auto_tethering and Params is not None else None
+    owner = (self._auto_params.get("AutoTetheringActive") or "") if self._auto_params else ""
+    self._auto_tethering = AutoTethering(owner)
+    self._auto_tethering_ready = False
+    self._auto_tethering_pending = False
+    self._network_action_epoch = 0
+    self._forwarding_connection = ""
 
     self._last_network_scan: float = 0.0
     self._callback_queue: list[Callable] = []
@@ -199,6 +207,7 @@ class WifiManager:
     self._forgotten: list[Callable[[str | None], None]] = []
     self._networks_updated: list[Callable[[list[Network]], None]] = []
     self._disconnected: list[Callable[[], None]] = []
+    self._state_changed: list[Callable[[], None]] = []
 
     self._scan_lock = threading.Lock()
     self._scan_thread = threading.Thread(target=self._network_scanner, daemon=True)
@@ -226,6 +235,7 @@ class WifiManager:
       self._init_wifi_state()
 
       self._tethering_password = self._get_tethering_password()
+      self._auto_tethering_ready = True
       cloudlog.debug("WifiManager initialized")
 
     threading.Thread(target=worker, daemon=True).start()
@@ -242,6 +252,8 @@ class WifiManager:
     def worker():
       if self._wifi_device is None:
         cloudlog.warning("No WiFi device found")
+        self._wifi_state = WifiState()
+        self._enqueue_callbacks(self._state_changed)
         return
 
       epoch = self._user_epoch
@@ -265,6 +277,7 @@ class WifiManager:
         return
 
       self._wifi_state = WifiState(ssid=ssid, status=status)
+      self._enqueue_callbacks(self._state_changed)
 
     if block:
       worker()
@@ -275,7 +288,8 @@ class WifiManager:
                     activated: Callable[[], None] | None = None,
                     forgotten: Callable[[str | None], None] | None = None,
                     networks_updated: Callable[[list[Network]], None] | None = None,
-                    disconnected: Callable[[], None] | None = None):
+                    disconnected: Callable[[], None] | None = None,
+                    state_changed: Callable[[], None] | None = None):
     if need_auth is not None:
       self._need_auth.append(need_auth)
     if activated is not None:
@@ -286,6 +300,8 @@ class WifiManager:
       self._networks_updated.append(networks_updated)
     if disconnected is not None:
       self._disconnected.append(disconnected)
+    if state_changed is not None:
+      self._state_changed.append(state_changed)
 
   @property
   def networks(self) -> list[Network]:
@@ -431,6 +447,9 @@ class WifiManager:
         return
 
       self._set_connecting(None)
+      self._ipv4_address = ""
+      self._current_network_metered = MeteredType.UNKNOWN
+      self._enqueue_callbacks(self._state_changed)
 
     elif new_state in (NMDeviceState.PREPARE, NMDeviceState.CONFIG):
       epoch = self._user_epoch
@@ -492,7 +511,10 @@ class WifiManager:
 
       self._wifi_state = wifi_state
       self._enqueue_callbacks(self._activated)
-      self._update_active_connection_info()
+      try:
+        self._update_active_connection_info()
+      finally:
+        self._enqueue_callbacks(self._state_changed)
 
       # Persist volatile connections (created by AddAndActivateConnection2) to disk
       if conn_path is not None:
@@ -511,11 +533,134 @@ class WifiManager:
 
   def _network_scanner(self):
     while not self._exit:
-      if self._active:
-        if time.monotonic() - self._last_network_scan > SCAN_PERIOD_SECONDS:
-          self._request_scan()
-          self._last_network_scan = time.monotonic()
+      try:
+        self._queue_auto_tethering()
+        if self._active:
+          if time.monotonic() - self._last_network_scan > SCAN_PERIOD_SECONDS:
+            self._request_scan()
+            self._last_network_scan = time.monotonic()
+      except Exception:
+        cloudlog.exception("WiFi scanner failed")
       time.sleep(1 / 2.)
+
+  def _manual_network_action(self):
+    # Separate from _user_epoch: NM signals also increment that counter.
+    self._network_action_epoch = getattr(self, '_network_action_epoch', 0) + 1
+    self._forwarding_connection = ""
+    if getattr(self, '_auto_params', None) is not None:
+      self._auto_params.remove("AutoTetheringActive")
+
+  def _queue_auto_tethering(self):
+    if not self._auto_tethering_ready or self._auto_tethering_pending or self._auto_params is None:
+      return
+    self._auto_tethering_pending = True
+
+    def worker():
+      try:
+        self._update_auto_tethering()
+      finally:
+        self._auto_tethering_pending = False
+    self._requests.put(worker)
+
+  def _auto_tethering_inputs(self) -> tuple[bool, bool | None, int]:
+    enabled = self._auto_params.get_bool("AutoTethering")
+    offroad = self._auto_params.get("IsOffroad")
+    return enabled, not offroad if isinstance(offroad, bool) else None, self._network_action_epoch
+
+  def _tethering_dbus_state(self) -> TetheringState:
+    # Read the actual adapter, not the optimistic SSID shown during activation.
+    dev_addr = DBusAddress(self._wifi_device, bus_name=NM, interface=NM_DEVICE_IFACE)
+    wifi_addr = DBusAddress(self._wifi_device, bus_name=NM, interface=NM_WIRELESS_IFACE)
+    dev = self._router_main.send_and_get_reply(Properties(dev_addr).get_all())
+    wifi = self._router_main.send_and_get_reply(Properties(wifi_addr).get('Mode'))
+    if dev.header.message_type == MessageType.error or wifi.header.message_type == MessageType.error:
+      raise RuntimeError("Unable to read WiFi adapter state")
+    props = dev.body[0]
+    active = props.get('ActiveConnection', ('o', '/'))[1]
+    connection = None
+    if active != '/':
+      addr = DBusAddress(active, bus_name=NM, interface=NM_ACTIVE_CONNECTION_IFACE)
+      reply = self._router_main.send_and_get_reply(Properties(addr).get('Connection'))
+      if reply.header.message_type == MessageType.error:
+        raise RuntimeError("WiFi active connection changed during state read")
+      connection = reply.body[0][1]
+    return TetheringState(props['State'][1], wifi.body[0][1], active if active != '/' else '',
+                          connection is not None and connection == self._connections.get(self._tethering_ssid))
+
+  def _save_auto_tethering_owner(self):
+    owner = self._auto_tethering.owned_connection
+    if (self._auto_params.get("AutoTetheringActive") or "") != owner:
+      if owner:
+        self._auto_params.put("AutoTetheringActive", owner, block=True)
+      else:
+        self._auto_params.remove("AutoTetheringActive")
+
+  def _update_auto_tethering(self):
+    if self._exit or self._wifi_device is None:
+      return
+    now = time.monotonic()
+    inputs = self._auto_tethering_inputs()
+    policy = self._auto_tethering
+    policy.update(*inputs, now)
+    self._save_auto_tethering_owner()
+    if policy.target is None and not self._forwarding_connection:
+      return
+    state = self._tethering_dbus_state()
+    # A queued action must never use the road state or manual choice from when
+    # it was queued, including changes while NetworkManager was answering.
+    current_inputs = self._auto_tethering_inputs()
+    if current_inputs != inputs:
+      policy.update(*current_inputs, time.monotonic())
+      self._save_auto_tethering_owner()
+      return
+
+    if (self._forwarding_connection and state.active_connection == self._forwarding_connection and
+        state.hotspot and state.device_state == NMDeviceState.ACTIVATED):
+      self._ipv4_forward = self._auto_params.get("PrimeType") in (0, 2)  # NONE/LITE, matching the 3X settings policy
+      if not self._ipv4_forward:
+        subprocess.run(["sudo", "sysctl", "net.ipv4.ip_forward=0"], check=False, timeout=3)
+      self._forwarding_connection = ""
+    elif policy.target is None and state.active_connection != self._forwarding_connection:
+      self._forwarding_connection = ""
+
+    action = policy.action(state, now)
+    self._save_auto_tethering_owner()
+    if action is None:
+      return
+    def allowed():
+      return not self._exit and self._auto_tethering_inputs() == inputs
+    if action == TetheringAction.START:
+      path = self._connections.get(self._tethering_ssid)
+      if path is None:
+        return
+      self._ipv4_forward = self._auto_params.get("PrimeType") in (0, 2)
+      if not allowed():
+        return
+      self._set_connecting(self._tethering_ssid)
+      reply = self._router_main.send_and_get_reply(new_method_call(self._nm, 'ActivateConnection', 'ooo', (path, self._wifi_device, '/')))
+      if reply.header.message_type != MessageType.error:
+        policy.accepted(action, now, reply.body[0])
+        self._forwarding_connection = reply.body[0]
+    elif action == TetheringAction.STOP:
+      if not allowed():
+        return
+      reply = self._router_main.send_and_get_reply(new_method_call(self._nm, 'DeactivateConnection', 'o', (state.active_connection,)))
+      if reply.header.message_type != MessageType.error:
+        policy.accepted(action, now)
+    else:
+      # DeactivateConnection does not wait for the radio to leave AP mode. The
+      # state gate above waits for that, then lets NM select saved networks.
+      dev_addr = DBusAddress(self._wifi_device, bus_name=NM, interface=NM_DEVICE_IFACE)
+      if not allowed():
+        return
+      reply = self._router_main.send_and_get_reply(Properties(dev_addr).set('Autoconnect', 'b', True))
+      if reply.header.message_type != MessageType.error and self._request_scan(guard=allowed):
+        policy.accepted(action, now)
+    # If a manual choice arrived during a DBus operation, it owns subsequent
+    # changes. If parking arrived, the next tick cleans up this accepted AP.
+    if self._network_action_epoch != inputs[2]:
+      policy.update(*self._auto_tethering_inputs(), time.monotonic())
+    self._save_auto_tethering_owner()
 
   def _wait_for_wifi_device(self):
     while not self._exit:
@@ -644,6 +789,7 @@ class WifiManager:
     self._router_main.send_and_get_reply(new_method_call(settings_addr, 'AddConnection', 'a{sa{sv}}', (connection,)))
 
   def connect_to_network(self, ssid: str, password: str, hidden: bool = False):
+    self._manual_network_action()
     self._set_connecting(ssid)
 
     def worker():
@@ -695,6 +841,7 @@ class WifiManager:
     self._requests.put(worker)
 
   def forget_connection(self, ssid: str, block: bool = False):
+    self._manual_network_action()
     def worker():
       conn_path = self._connections.get(ssid, None)
       if conn_path is None:
@@ -710,50 +857,65 @@ class WifiManager:
     else:
       self._requests.put(worker)
 
+  def _recover_wifi_state(self, previous_state: WifiState, epoch: int):
+    if self._user_epoch != epoch:
+      return
+    try:
+      self._init_wifi_state()
+    except Exception:
+      # D-Bus may itself be unavailable. Restore the last known state so the
+      # controls can retry, but never overwrite a newer user action.
+      if self._user_epoch == epoch:
+        self._wifi_state = previous_state
+        self._enqueue_callbacks(self._state_changed)
+      raise
+
   def activate_connection(self, ssid: str, block: bool = False):
+    self._manual_network_action()
+    previous_state = self._wifi_state
     self._set_connecting(ssid)
+    epoch = self._user_epoch
 
     def worker():
       conn_path = self._connections.get(ssid, None)
       if conn_path is None or self._wifi_device is None:
         cloudlog.warning(f"Failed to activate connection for {ssid}: conn_path={conn_path}, wifi_device={self._wifi_device}")
         # TODO: expose a failed connection state in the UI
-        self._init_wifi_state()
+        self._recover_wifi_state(previous_state, epoch)
         return
 
-      reply = self._router_main.send_and_get_reply(new_method_call(self._nm, 'ActivateConnection', 'ooo',
-                                                                   (conn_path, self._wifi_device, "/")))
+      try:
+        reply = self._router_main.send_and_get_reply(new_method_call(self._nm, 'ActivateConnection', 'ooo',
+                                                                     (conn_path, self._wifi_device, "/")))
+      except Exception:
+        self._recover_wifi_state(previous_state, epoch)
+        raise
 
       if reply.header.message_type == MessageType.error:
         cloudlog.warning(f"Failed to activate connection for {ssid}: {reply}")
         # TODO: expose a failed connection state in the UI
-        self._init_wifi_state()
+        self._recover_wifi_state(previous_state, epoch)
 
     if block:
       worker()
     else:
       self._requests.put(worker)
 
-  def _deactivate_connection(self, ssid: str):
+  def _deactivate_connection(self, ssid: str) -> bool:
+    connection = self._connections.get(ssid)
+    if connection is None:
+      return False
     for active_conn in self._get_active_connections():
       conn_addr = DBusAddress(active_conn, bus_name=NM, interface=NM_ACTIVE_CONNECTION_IFACE)
-      reply = self._router_main.send_and_get_reply(Properties(conn_addr).get('SpecificObject'))
+      reply = self._router_main.send_and_get_reply(Properties(conn_addr).get('Connection'))
       if reply.header.message_type == MessageType.error:
         continue  # object gone (e.g. rapid connect/disconnect)
-
-      specific_obj_path = reply.body[0][1]
-
-      if specific_obj_path != "/":
-        ap_addr = DBusAddress(specific_obj_path, bus_name=NM, interface=NM_ACCESS_POINT_IFACE)
-        ap_reply = self._router_main.send_and_get_reply(Properties(ap_addr).get('Ssid'))
-        if ap_reply.header.message_type == MessageType.error:
-          continue  # AP gone (e.g. mode switch)
-
-        ap_ssid = bytes(ap_reply.body[0][1]).decode("utf-8", "replace")
-
-        if ap_ssid == ssid:
-          self._router_main.send_and_get_reply(new_method_call(self._nm, 'DeactivateConnection', 'o', (active_conn,)))
-          return
+      # AP mode need not have a SpecificObject access point. Its settings
+      # profile identifies the hotspot reliably in either WiFi mode.
+      if reply.body[0][1] == connection:
+        reply = self._router_main.send_and_get_reply(new_method_call(self._nm, 'DeactivateConnection', 'o', (active_conn,)))
+        return reply.header.message_type != MessageType.error
+    return False
 
   def is_tethering_active(self) -> bool:
     # Check ssid, not connected_ssid, to also catch connecting state
@@ -763,7 +925,7 @@ class WifiManager:
     return ssid in self._connections
 
   def set_tethering_password(self, password: str):
-    def worker():
+    def update_password():
       conn_path = self._connections.get(self._tethering_ssid, None)
       if conn_path is None:
         cloudlog.warning('No tethering connection found')
@@ -785,6 +947,12 @@ class WifiManager:
       self._tethering_password = password
       if self.is_tethering_active():
         self.activate_connection(self._tethering_ssid, block=True)
+
+    def worker():
+      try:
+        update_password()
+      finally:
+        self._enqueue_callbacks(self._state_changed)
 
     self._requests.put(worker)
 
@@ -813,17 +981,33 @@ class WifiManager:
     self._ipv4_forward = enabled
 
   def set_tethering_active(self, active: bool):
+    self._manual_network_action()
+    previous_state, recovery_epoch = self._wifi_state, self._user_epoch
     def worker():
       if active:
         self.activate_connection(self._tethering_ssid, block=True)
 
         if not self._ipv4_forward:
+          epoch = self._network_action_epoch
           def disable_forward():
-            cloudlog.warning("net.ipv4.ip_forward = 0")
-            subprocess.run(["sudo", "sysctl", "net.ipv4.ip_forward=0"], check=False)
-          threading.Timer(5, disable_forward).start()
+            def apply():
+              if self._exit or self._network_action_epoch != epoch or self._ipv4_forward:
+                return
+              state = self._tethering_dbus_state()
+              if state.hotspot and self._network_action_epoch == epoch and not self._ipv4_forward:
+                subprocess.run(["sudo", "sysctl", "net.ipv4.ip_forward=0"], check=False, timeout=3)
+            self._requests.put(apply)
+          timer = threading.Timer(5, disable_forward)
+          timer.daemon = True
+          timer.start()
       else:
-        self._deactivate_connection(self._tethering_ssid)
+        try:
+          accepted = self._deactivate_connection(self._tethering_ssid)
+        except Exception:
+          self._recover_wifi_state(previous_state, recovery_epoch)
+          raise
+        if not accepted:
+          self._recover_wifi_state(previous_state, recovery_epoch)
 
     self._requests.put(worker)
 
@@ -852,16 +1036,24 @@ class WifiManager:
 
     self._requests.put(worker)
 
-  def _request_scan(self):
+  def _request_scan(self, guard: Callable[[], bool] | None = None) -> bool:
     if self._wifi_device is None:
       cloudlog.warning("No WiFi device found")
-      return
+      return False
+
+    state = self._tethering_dbus_state()
+    if state.mode == 3 or state.device_state not in (NMDeviceState.DISCONNECTED, NMDeviceState.ACTIVATED):
+      return False
+    if guard is not None and not guard():
+      return False
 
     wifi_addr = DBusAddress(self._wifi_device, bus_name=NM, interface=NM_WIRELESS_IFACE)
     reply = self._router_main.send_and_get_reply(new_method_call(wifi_addr, 'RequestScan', 'a{sv}', ({},)))
 
     if reply.header.message_type == MessageType.error:
       cloudlog.warning(f"Failed to request scan: {reply}")
+      return False
+    return True
 
   def _update_networks(self, block: bool = True):
     if not self._active:
