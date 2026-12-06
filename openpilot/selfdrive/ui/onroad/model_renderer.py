@@ -6,13 +6,15 @@ from dataclasses import dataclass, field
 from openpilot.common.params import Params
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
-from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, rounded_triangle
+from openpilot.selfdrive.ui.onroad.lead_geometry import lead_bar_polygon, lead_fill_alpha
 from openpilot.selfdrive.ui.onroad.lane_policy_style import boundary_colors
+from openpilot.selfdrive.ui.onroad.overlay_style import ENTRY_FADE_FRACTION, PATH_START_FADE_FRACTION, nominal_lane_width
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
-from openpilot.selfdrive.ui.onroad.stop_bar import draw_stop_bar
+from openpilot.selfdrive.ui.onroad.stop_bar import _flat_fan, _inset_quad, draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import StopBarPresentation, stop_bar_fade_allowed
 from openpilot.system.ui.lib.application import gui_app, FontWeight
-from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+from openpilot.system.ui.lib.overlay import draw_overlay
+from openpilot.system.ui.lib.polygon import Gradient
 from openpilot.system.ui.widgets import Widget
 
 CLIP_MARGIN = 500
@@ -35,8 +37,8 @@ class ModelPoints:
 
 @dataclass
 class LeadVehicle:
-  glow: list[tuple[float, float]] = field(default_factory=list)
-  chevron: list[tuple[float, float]] = field(default_factory=list)
+  outline: list[tuple[float, float]] = field(default_factory=list)
+  fill: list[tuple[float, float]] = field(default_factory=list)
   fill_alpha: int = 0
 
 
@@ -134,7 +136,7 @@ class ModelRenderer(Widget):
     if self._stop_bar.marker is not None and calibrated:
       draw_stop_bar(self._stop_bar.marker, sm['carState'].vEgo, self._path_offset_z, self._project_stop_point,
                     rect, gui_app.font(FontWeight.BOLD), ui_state.is_metric, path=self._path.raw_points,
-                    edges=self._stop_bar.edges, opacity=self._stop_bar.opacity)
+                    projected_path=self._path.projected_points, opacity=self._stop_bar.opacity)
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()
@@ -167,7 +169,9 @@ class ModelRenderer(Widget):
         z = self._path.raw_points[idx, 2] if idx < len(self._path.raw_points) else 0.0
         point = self._map_to_screen(d_rel, -y_rel, z + self._path_offset_z)
         if point:
-          self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect)
+          sides = [self._project_stop_point(d_rel, -y_rel + offset, z + self._path_offset_z) for offset in (-.9, .9)]
+          width = abs(sides[1][0] - sides[0][0]) if all(p is not None for p in sides) else 0.
+          self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, point, self._rect, width)
 
   def _update_model(self, lead, path_x_array):
     """Update model visualization data based on model message"""
@@ -241,21 +245,14 @@ class ModelRenderer(Widget):
       stops=gradient_stops,
     )
 
-  def _update_lead_vehicle(self, d_rel, v_rel, point, rect):
-    fill_alpha = lead_fill_alpha(d_rel, v_rel)
-
-    # Calculate size and position
-    sz = np.clip((25 * 30) / (d_rel / 3 + 30), 15.0, 30.0) * 2.35
-    x = np.clip(point[0], 0.0, rect.width - sz / 2)
-    y = min(point[1], rect.height - sz * 0.6)
-
-    g_xo = sz / 5
-    g_yo = sz / 10
-
-    glow = [(x + (sz * 1.35) + g_xo, y + sz + g_yo), (x, y - g_yo), (x - (sz * 1.35) - g_xo, y + sz + g_yo)]
-    chevron = [(x + (sz * 1.25), y + sz), (x, y), (x - (sz * 1.25), y + sz)]
-
-    return LeadVehicle(glow=rounded_triangle(glow), chevron=rounded_triangle(chevron), fill_alpha=int(fill_alpha))
+  def _update_lead_vehicle(self, d_rel, v_rel, point, rect, fallback_width):
+    bar = lead_bar_polygon(point, (rect.x, rect.y, rect.width, rect.height),
+                           self._path.projected_points, fallback_width)
+    if bar is None:
+      return LeadVehicle()
+    scale = min(rect.width / 1080., rect.height / 540.)
+    return LeadVehicle(outline=_flat_fan(bar), fill=_flat_fan(_inset_quad(bar, 2. * scale)),
+                       fill_alpha=lead_fill_alpha(d_rel, v_rel))
 
   def _draw_lane_lines(self):
     """Draw lane lines and road edges"""
@@ -277,7 +274,7 @@ class ModelRenderer(Widget):
           color = styles[i - 1][0] or color
         elif ui_state.lane_policy_line_color is not None:
           color = ui_state.lane_policy_line_color
-      draw_polygon(self._rect, lane_line.projected_points, rl.Color(*color, int(alpha * 255)))
+      self._draw_overlay(lane_line.projected_points, rl.Color(*color, int(alpha * 255)))
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
@@ -285,27 +282,41 @@ class ModelRenderer(Widget):
 
       alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0)
       color = rl.Color(255, 0, 0, int(alpha * 255))
-      draw_polygon(self._rect, road_edge.projected_points, color)
+      self._draw_overlay(road_edge.projected_points, color)
 
   def _draw_path(self):
     if not self._path.projected_points.size:
       return
 
     if not ui_state.has_longitudinal_control:
-      draw_polygon(self._rect, self._path.projected_points, gradient=STOCK_PATH_GRADIENT)
+      self._draw_overlay(self._path.projected_points, gradient=STOCK_PATH_GRADIENT, path=True)
     elif len(self._path_gradient.colors) > 1:
-      draw_polygon(self._rect, self._path.projected_points, gradient=self._path_gradient)
+      self._draw_overlay(self._path.projected_points, gradient=self._path_gradient, path=True)
     else:
-      draw_polygon(self._rect, self._path.projected_points, rl.Color(255, 255, 255, 30))
+      self._draw_overlay(self._path.projected_points, rl.Color(255, 255, 255, 30), path=True)
+
+  def _draw_overlay(self, points, color=None, *, gradient=None, path=False):
+    height = self._rect.height
+    edge_fade = ENTRY_FADE_FRACTION * height
+    start_fade = PATH_START_FADE_FRACTION * height if path else edge_fade
+    feather = 0.
+    if path:
+      rect = (self._rect.x, self._rect.y, self._rect.width, height)
+      feather = nominal_lane_width(self._car_space_transform, rect, self._path_offset_z,
+                                   max(self.LANE_LINE_WIDTHS), self._draw_offset())
+    draw_overlay(self._rect, points, color, gradient=gradient, side_feather=feather,
+                 screen_fade=edge_fade, bottom_fade=start_fade, start_fade=start_fade,
+                 end_fade=start_fade if path else 0.)
 
   def _draw_lead_indicator(self):
     # Draw lead vehicles if available
     for lead in self._lead_vehicles:
-      if not lead.glow or not lead.chevron:
+      if not lead.outline:
         continue
 
-      rl.draw_triangle_fan(lead.glow, len(lead.glow), rl.Color(218, 202, 37, 255))
-      rl.draw_triangle_fan(lead.chevron, len(lead.chevron), rl.Color(201, 34, 49, lead.fill_alpha))
+      rl.draw_triangle_fan(lead.outline, len(lead.outline), rl.Color(218, 202, 37, 255))
+      if lead.fill_alpha:
+        rl.draw_triangle_fan(lead.fill, len(lead.fill), rl.Color(201, 34, 49, lead.fill_alpha))
 
   @staticmethod
   def _get_path_length_idx(pos_x_array: np.ndarray, path_distance: float) -> int:

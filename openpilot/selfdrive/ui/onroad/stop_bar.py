@@ -1,34 +1,34 @@
-"""Lane-wide ground bars with Batmobile's approach and stop/hold colours."""
+"""Path-wide ground bars with Batmobile's approach and stop/hold colours."""
 import math
 import numpy as np
 
 from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha
+from openpilot.selfdrive.ui.onroad.lead_bar_geometry import nearest_path_bounds_at_y, path_bounds_at_y
 from openpilot.selfdrive.ui.onroad.model_stop import distance_label
-from openpilot.selfdrive.ui.onroad.stop_bar_animation import LANE_EDGES, valid_path
+from openpilot.selfdrive.ui.onroad.stop_bar_animation import valid_path
 
 STOP_BAR_LENGTH = 10.  # projected pixels at the base C3X drawing scale
-STOP_DOCK_WIDTH = 450.
+PATH_EDGES = (-.9, .9)  # same world-space half-width as the rendered planned path
 
 
-def stop_bar_geometry(marker, camera_height, project, rect, *, path=None, edges=LANE_EDGES):
-  """Project a lane-wide ground quad at the marker's unchanged model position."""
+def stop_bar_geometry(marker, camera_height, project, rect, *, path=None, projected_path=None):
+  """Keep the marker's depth, then match the drawn path at each displayed row."""
   scale = min(rect.width / 1080., rect.height / 540.)
-  w = min(STOP_DOCK_WIDTH, rect.width * .65)
   x, y = rect.x + rect.width / 2, rect.y + rect.height - 72 * scale
   h = STOP_BAR_LENGTH * scale
-  points = np.array([(x - w / 2, y), (x + w / 2, y), (x + w / 2, y + h), (x - w / 2, y + h)])
+  points = np.array([(x, y), (x, y), (x, y + h), (x, y + h)])
+  path = valid_path(path)
   docked = True
-  if (marker.position is not None and all(math.isfinite(v) for v in (*marker.position, marker.yaw, camera_height, *edges)) and
-      marker.position[0] >= .5 and .5 <= camera_height <= 3. and edges[0] < edges[1]):
+  if (marker.position is not None and all(math.isfinite(v) for v in (*marker.position, marker.yaw, camera_height)) and
+      marker.position[0] >= .5 and .5 <= camera_height <= 3.):
     point = np.asarray(marker.position, dtype=float)
     near = point - min(6., .25 * point[0]) * np.array([math.cos(marker.yaw), math.sin(marker.yaw), 0.])
-    path = valid_path(path)
     if path is not None:
       near[0] = point[0] - min(6., .25 * point[0])
       for axis in (1, 2):
         near[axis] = point[axis] + np.interp(near[0], path[:, 0], path[:, axis]) - np.interp(point[0], path[:, 0], path[:, axis])
-    corners = (point + (0., edges[0], camera_height), point + (0., edges[1], camera_height),
-               near + (0., edges[1], camera_height), near + (0., edges[0], camera_height))
+    corners = (point + (0., PATH_EDGES[0], camera_height), point + (0., PATH_EDGES[1], camera_height),
+               near + (0., PATH_EDGES[1], camera_height), near + (0., PATH_EDGES[0], camera_height))
     projected = [project(*corner) for corner in corners]
     if all(p is not None and all(math.isfinite(v) for v in p) for p in projected):
       bar = np.asarray(projected, dtype=float)
@@ -39,11 +39,36 @@ def stop_bar_geometry(marker, camera_height, project, rect, *, path=None, edges=
         if np.ptp(bar[:, 0]) <= rect.width - 32 * scale:
           points, docked = bar, False
 
+  if docked:
+    # Prefer the visible planned path, including when its last projected row is
+    # above the dock. Without it, project the same 0.9 m path half-width instead
+    # of retaining a fixed screen width or falling back to perceived lanes.
+    bounds = nearest_path_bounds_at_y(projected_path, y)
+    if bounds is None and math.isfinite(camera_height) and .5 <= camera_height <= 3.:
+      usable = path[path[:, 0] >= .5] if path is not None else ()
+      reference = usable[0] if len(usable) else np.array([1., 0., 0.])
+      projected = [project(*(reference + (0., edge, camera_height))) for edge in PATH_EDGES]
+      if all(p is not None and all(math.isfinite(v) for v in p) for p in projected):
+        width = min(abs(projected[1][0] - projected[0][0]), rect.width - 32 * scale)
+        bounds = (x - width / 2, x + width / 2)
+    if bounds is not None:
+      points[[0, 3], 0], points[[1, 2], 0] = bounds
+
   # Retain the close/held-stop dock when the target leaves the camera view.
   low = np.array([rect.x + 16 * scale, rect.y + 16 * scale])
   high = np.array([rect.x + rect.width - 16 * scale, rect.y + rect.height - 60 * scale])
   shift = np.maximum(low - points.min(axis=0), 0.) + np.minimum(high - points.max(axis=0), 0.)
-  return points + shift, docked or bool(np.any(shift))
+  points += shift
+  docked |= bool(np.any(shift))
+  # Width is sampled after the visual clamp, not at the original model depth.
+  # Sampling each corner preserves the projected bar's roll and thickness.
+  for index, side in enumerate((0, 1, 1, 0)):
+    bounds = path_bounds_at_y(projected_path, points[index, 1])
+    if bounds is None and docked:
+      bounds = nearest_path_bounds_at_y(projected_path, points[index, 1])
+    if bounds is not None:
+      points[index, 0] = np.clip(bounds[side], low[0], high[0])
+  return points, docked
 
 
 def _flat_fan(points):
@@ -75,11 +100,11 @@ def _inset_quad(points, amount):
   return np.asarray(inner)
 
 
-def draw_stop_bar(marker, speed, camera_height, project, rect, font, metric, *, path=None, edges=LANE_EDGES, opacity=None):
+def draw_stop_bar(marker, speed, camera_height, project, rect, font, metric, *, path=None, projected_path=None, opacity=None):
   import raylib_nb as rl
   from openpilot.system.ui.lib.text_measure import measure_text_cached
 
-  points, docked = stop_bar_geometry(marker, camera_height, project, rect, path=path, edges=edges)
+  points, docked = stop_bar_geometry(marker, camera_height, project, rect, path=path, projected_path=projected_path)
   if marker.trajectory_only and docked:
     return  # an approach cue belongs down the road, never in the near-stop dock
   scale = min(rect.width / 1080., rect.height / 540.)

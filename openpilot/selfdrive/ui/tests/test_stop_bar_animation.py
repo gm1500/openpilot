@@ -7,7 +7,7 @@ import pytest
 
 from openpilot.selfdrive.ui.onroad.model_stop import StopMarker
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import (
-  LANE_EDGES, StopBarPresentation, lane_edges_at_stop, stop_bar_fade_allowed,
+  StopBarPresentation, stop_bar_fade_allowed,
 )
 from openpilot.selfdrive.ui.tests.test_model_stop import SM, model
 
@@ -73,48 +73,16 @@ def test_current_target_and_visibility_are_immediate(marker, distance, trajector
   assert marker.distance == distance
 
 
-def test_edges_ease_without_easing_target(marker):
+def test_lane_estimates_do_not_animate_path_width_or_target(marker):
   presentation = StopBarPresentation()
   advance(presentation, marker, road(), 100.)
   closer = replace(marker, position=(13.52, 0., 0.), distance=12.)
-  advance(presentation, closer, road(-2.8, 2.8), 100.2)
-  np.testing.assert_allclose(presentation.edges, (-2.3, 2.3))
+  changed = road(-2.8, 2.8)
+  changed.laneLineProbs = [0., 0., 0., 0.]
+  advance(presentation, closer, changed, 100.2)
   assert presentation.marker is closer
-  advance(presentation, closer, road(-2.8, 2.8), 100.4)
-  np.testing.assert_allclose(presentation.edges, (-2.55, 2.55))
-
-
-def test_lane_edges_use_position_and_curved_path_not_label_distance(marker):
-  prediction = road(curve=.002)
-  prediction.laneLines[1].y -= .01 * prediction.position.x
-  prediction.laneLines[2].y += .02 * prediction.position.x
-  assert lane_edges_at_stop(marker, prediction) == pytest.approx((-1.8 - .01 * 31.52, 1.8 + .02 * 31.52))
-
-
-@pytest.mark.parametrize('probability', [0., .5, .50001, 1., float('nan')])
-def test_lane_probability_threshold_and_independent_fallback(marker, probability):
-  prediction = road(-2.5, 2.5)
-  prediction.laneLineProbs[1:3] = [probability, 0.]
-  expected_left = -2.5 if probability > .5 else -1.8
-  assert lane_edges_at_stop(marker, prediction) == pytest.approx((expected_left, 1.8))
-
-
-@pytest.mark.parametrize('failure', ['missing', 'nonfinite', 'reversed', 'crossed', 'unknown_position'])
-def test_unusable_lane_edges_fall_back(marker, failure):
-  prediction = road()
-  if failure == 'missing':
-    prediction.laneLines = []
-  elif failure == 'nonfinite':
-    prediction.laneLines[1].y[:] = np.nan
-    prediction.laneLines[2].y[:] = np.nan
-  elif failure == 'reversed':
-    for line in prediction.laneLines:
-      line.x = line.x[::-1]
-  elif failure == 'crossed':
-    prediction = road(2., -2.)
-  else:
-    marker = replace(marker, position=None)
-  assert lane_edges_at_stop(marker, prediction) == LANE_EDGES
+  assert presentation.opacity == 1.
+  assert not hasattr(presentation, 'edges')
 
 
 def test_engagement_fades_independently_of_visibility(marker):
@@ -257,7 +225,8 @@ def test_renderer_preserves_current_marker_and_clears_before_calibration_early_r
   renderer._stop_bar = StopBarPresentation()
   renderer._path = NS(raw_points=np.array([healthy_sm['modelV2'].position.x,
                                          healthy_sm['modelV2'].position.y,
-                                         healthy_sm['modelV2'].position.z]).T)
+                                         healthy_sm['modelV2'].position.z]).T,
+                      projected_points=np.array([(500., 800.), (900., 400.), (1000., 400.), (1500., 800.)]))
   renderer._transform_dirty = False
   renderer._draw_lane_lines = Mock()
   renderer._draw_path = Mock()
@@ -266,6 +235,7 @@ def test_renderer_preserves_current_marker_and_clears_before_calibration_early_r
   renderer._render(rect)
   assert draw.call_args.args[0] is marker
   assert draw.call_args.kwargs['path'] is renderer._path.raw_points
+  assert draw.call_args.kwargs['projected_path'] is renderer._path.projected_points
   assert draw.call_args.kwargs['opacity'] == renderer._stop_bar.opacity
 
   closer = replace(marker, position=(13.52, 0., 0.), distance=12.)
