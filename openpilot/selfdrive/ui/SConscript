@@ -3,6 +3,10 @@ from pathlib import Path
 
 Import('env', 'arch', 'common')
 
+# The parked eye composites its concentric light layers in one native pass.
+env.SharedLibrary('#openpilot/system/ui/lib/sentry_eye_raster',
+                  '#openpilot/system/ui/lib/sentry_eye_raster.cc', LIBS=[])
+
 if GetOption('installers') and arch == "comma_arm64":
   # build installers
   raylib_dir = Path(importlib.util.find_spec("raylib").submodule_search_locations[0]) / "install"
