@@ -8,6 +8,12 @@ from openpilot.system.ui.widgets import Widget
 from openpilot.selfdrive.ui.ui_state import ui_state
 
 
+MAP_LABELS = {
+  'active': 'MAP ON', 'armed': 'MAP READY', 'waiting': 'MAP WAIT', 'paused': 'MAP HOLD',
+  'off': 'MAP OFF', 'estimated': 'MAP EST', 'e2e': 'NO MAP LIMIT',
+}
+
+
 def draw_speed_limit(rect: rl.Rectangle, speed_limit: float | None, set_speed: float | None, is_metric: bool, set_color: rl.Color,
                      state: str = 'unsupported', pulse_elapsed: float | None = None, advisory: bool = False,
                      e2e_override: bool = False, zone_type: str = 'none') -> None:
@@ -37,7 +43,9 @@ def draw_speed_limit(rect: rl.Rectangle, speed_limit: float | None, set_speed: f
     rl.draw_rectangle_rec(rl.Rectangle(header.x, header.y + header.height - radius, header.width, radius), color)
   inset = 3 * scale
   border = rl.Rectangle(rect.x + inset, rect.y + inset, rect.width - 2 * inset, rect.height - 2 * inset)
-  rl.draw_rectangle_rounded_lines_ex(border, 0.08, 8, 3 * scale, black)
+  # The wider, opaque map-state outline below covers the plain outline.
+  if state not in MAP_LABELS:
+    rl.draw_rectangle_rounded_lines_ex(border, 0.08, 8, 3 * scale, black)
 
   def text(value: str, y: float, height: float, size: float, color: rl.Color, bold: bool = True):
     face = font if bold else medium
@@ -69,15 +77,13 @@ def draw_speed_limit(rect: rl.Rectangle, speed_limit: float | None, set_speed: f
   subtext = rl.Rectangle(rect.x, rect.y + rect.height + 7 * scale, rect.width, 64 * scale)
   rl.draw_rectangle_rounded(subtext, 0.2, 8, rl.Color(0, 0, 0, 166))
   text('–' if set_speed is None else str(round(set_speed)), 212, 61, 46, set_color)
-  labels = {'active': 'MAP ON', 'armed': 'MAP READY', 'waiting': 'MAP WAIT', 'paused': 'MAP HOLD', 'off': 'MAP OFF',
-            'estimated': 'MAP EST', 'e2e': 'NO MAP LIMIT'}
-  if state in labels:
+  if state in MAP_LABELS:
     color = (orange if e2e_override else rl.Color(13, 248, 122, 255) if state in ('active', 'armed') else
              rl.Color(255, 200, 96, 255) if state != 'off' else rl.LIGHTGRAY)
     rl.draw_rectangle_rounded_lines_ex(border, 0.08, 8, (7 if state in ('active', 'armed') else 4) * scale, color)
     status = rl.Rectangle(rect.x, rect.y + 276 * scale, rect.width, 29 * scale)
     rl.draw_rectangle_rounded(status, 0.2, 8, rl.Color(0, 0, 0, 190))
-    text(labels[state], 277, 27, 21, color)
+    text(MAP_LABELS[state], 277, 27, 21, color)
 
 
 class SpeedLimitButton(Widget):

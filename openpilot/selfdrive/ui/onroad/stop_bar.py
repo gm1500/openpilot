@@ -11,6 +11,8 @@ from openpilot.selfdrive.ui.onroad.stop_bar_animation import valid_path
 
 STOP_BAR_LENGTH = 10.  # projected pixels at the base C3X drawing scale
 PATH_EDGES = (-.9, .9)  # same world-space half-width as the rendered planned path
+NEXT_CORNER = np.array([1, 2, 3, 0])
+ADJACENT_EDGES = np.array([[3, 0], [0, 1], [1, 2], [2, 3]])
 
 
 def stop_bar_geometry(marker, camera_height, project, rect, *, path=None, projected_path=None):
@@ -78,15 +80,16 @@ def stop_bar_geometry(marker, camera_height, project, rect, *, path=None, projec
 
 def _flat_fan(points):
   points = np.asarray(points)
-  following = np.roll(points, -1, axis=0)
+  following = points[NEXT_CORNER]
   if np.sum(points[:, 0] * following[:, 1] - following[:, 0] * points[:, 1]) > 0:
     points = points[::-1]
-  return [tuple(points.mean(axis=0)), *map(tuple, points), tuple(points[0])]
+  vertices = list(map(tuple, points.tolist()))
+  return [tuple(points.mean(axis=0)), *vertices, vertices[0]]
 
 
 def _inset_quad(points, amount):
   """Inset along the actual edges so a rolled/skewed fill stays in its outline."""
-  directions = np.roll(points, -1, axis=0) - points
+  directions = points[NEXT_CORNER] - points
   lengths = np.linalg.norm(directions, axis=1)
   center = points.mean(axis=0)
   if np.any(lengths < 1e-6):
@@ -96,13 +99,12 @@ def _inset_quad(points, amount):
     normals *= -1
   limits = np.sum(normals * points, axis=1)
   amount = min(amount, .75 * np.min(np.sum(normals * center, axis=1) - limits))
-  inner = []
-  for i in range(4):
-    matrix = normals[[i - 1, i]]
-    if abs(np.linalg.det(matrix)) < 1e-6:
-      return center + .25 * (points - center)
-    inner.append(np.linalg.solve(matrix, limits[[i - 1, i]] + amount))
-  return np.asarray(inner)
+  # Intersect adjacent inset edges at all four corners in a single solve.
+  matrices = normals[ADJACENT_EDGES]
+  if np.any(np.abs(np.linalg.det(matrices)) < 1e-6):
+    return center + .25 * (points - center)
+  rhs = limits[ADJACENT_EDGES] + amount
+  return np.linalg.solve(matrices, rhs[..., None])[..., 0]
 
 
 @dataclass(frozen=True)

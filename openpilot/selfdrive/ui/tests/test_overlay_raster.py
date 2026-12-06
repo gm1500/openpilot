@@ -97,6 +97,19 @@ class TestOverlayRaster(unittest.TestCase):
     np.testing.assert_allclose(self.image[30:235, 140:200], baseline[30:235, 140:200], atol=1)
     self.assertLess(float(np.mean(difference)), .5)
 
+  def test_vertical_span_blend_matches_scalar_diagonal_gradient(self):
+    # Identical stops give both gradient directions the same ink. The diagonal
+    # draw exercises the per-pixel path; a sloping ribbon varies SIMD tail sizes.
+    points = np.array([[13.2, 251.4], [103.6, 95.9], [132.4, 26.3],
+                       [145.8, 30.7], [173.9, 106.1], [300.1, 247.1]], np.float32)
+    ramp = np.array([0x89cf3b19, 0x89cf3b19], np.uint32)
+    image = np.random.default_rng(42).integers(256, size=self.image.shape, dtype=np.uint8)
+    reference = image.copy()
+    args = {'points': points, 'ramp': ramp, 'feather': 19., 'screen': 24., 'bottom': 51., 'cap': 37., 'end': 42.}
+    self.assertEqual(self.draw(image=image, gradient=(0., .001, .1), **args), 0)
+    self.assertEqual(self.draw(image=reference, gradient=(.001, .001, .1), **args), 0)
+    np.testing.assert_array_equal(image, reference)
+
   def test_dynamic_gradient_keeps_color_and_opacity(self):
     # Eleven independently changing RGBA stops, including nonmonotonic brightness/alpha.
     stops = np.linspace(0., 1., 11)

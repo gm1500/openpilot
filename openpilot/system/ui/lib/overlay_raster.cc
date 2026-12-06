@@ -79,10 +79,14 @@ OpacityPlane cap_plane(const Point *points, int count, int row, int step, float 
   return plane;
 }
 
-// Rounded multiplication of all four packed channels by a/255.
-inline uint32_t multiply(uint32_t color, uint32_t a) {
-  uint32_t rb = (color & 0x00ff00ffU) * a + 0x00800080U;
-  uint32_t ga = ((color >> 8) & 0x00ff00ffU) * a + 0x00800080U;
+using Pixels4 = uint32_t __attribute__((vector_size(16)));
+using Floats4 = float __attribute__((vector_size(16)));
+
+// Same rounded /255 arithmetic for a single RGBA pixel or four independent pixels.
+template <typename Pixel>
+inline Pixel multiply(Pixel color, Pixel a) {
+  Pixel rb = (color & 0x00ff00ffU) * a + 0x00800080U;
+  Pixel ga = ((color >> 8) & 0x00ff00ffU) * a + 0x00800080U;
   rb = ((rb + ((rb >> 8) & 0x00ff00ffU)) >> 8) & 0x00ff00ffU;
   ga = (ga + ((ga >> 8) & 0x00ff00ffU)) & 0xff00ff00U;
   return rb | ga;
@@ -92,8 +96,17 @@ inline uint32_t premultiply(uint32_t color) {
   return (multiply(color, color >> 24) & 0x00ffffffU) | (color & 0xff000000U);
 }
 
-inline uint32_t over(uint32_t destination, uint32_t source) {
+template <typename Pixel>
+inline Pixel over(Pixel destination, Pixel source) {
   return source + multiply(destination, 255 - (source >> 24));
+}
+
+// A span can start at any pixel, including an unaligned vector address.
+inline void blend_four(uint32_t *destination, Pixels4 source) {
+  Pixels4 pixels;
+  std::memcpy(&pixels, destination, sizeof(pixels));
+  pixels = over(pixels, source);
+  std::memcpy(destination, &pixels, sizeof(pixels));
 }
 
 inline uint32_t opacity(float value) {
@@ -109,6 +122,12 @@ void solid_span(uint32_t *destination, int count, uint32_t color) {
   if ((color >> 24) == 255) {
     std::fill_n(destination, count, color);
   } else if (color != 0) {
+    const Pixels4 source = Pixels4{} + color;
+    while (count >= 4) {
+      blend_four(destination, source);
+      destination += 4;
+      count -= 4;
+    }
     for (int i = 0; i < count; ++i) destination[i] = over(destination[i], color);
   }
 }
@@ -127,25 +146,44 @@ inline uint32_t color_at(const Paint &paint, float row_t, float center_x) {
   return paint.colors[static_cast<int>(t * (paint.color_count - 1) + 0.5f)];
 }
 
+// std::min semantics applied lane by lane to either float or Floats4.
+template <typename F>
+inline F lane_min(F a, F b) { return b < a ? b : a; }
+
 // Only boundary bands take this path. The ordinary interior remains one
 // constant premultiplied color and the same integer blend as raylib's polygon.
 template <bool horizontal_gradient>
 void faded_span(uint32_t *destination, int x0, int x1, const Paint &paint, float row_t, uint32_t row_color,
                 float row_mask, float start_row, float end_row,
                 float left, float right, float left_inverse, float right_inverse) {
+  const auto coverage = [&](auto center) {
+    using F = decltype(center);
+    F entry = F{} + row_mask;
+    if (paint.screen_inverse > 0.0f) {
+      entry = lane_min(entry, (center - paint.screen_left) * paint.screen_inverse);
+      entry = lane_min(entry, (paint.screen_right - center) * paint.screen_inverse);
+    }
+    if (paint.start.x != 0.0f) entry = lane_min(entry, start_row + paint.start.x * center);
+    if (paint.end.x != 0.0f) entry = lane_min(entry, end_row + paint.end.x * center);
+    F side = F{} + 1.0f;
+    if (left_inverse > 0.0f) side = lane_min(side, (center - left) * left_inverse);
+    if (right_inverse > 0.0f) side = lane_min(side, (right - center) * right_inverse);
+    return (entry > 0.0f ? entry : F{}) * (side > 0.0f ? side : F{});
+  };
+
+  // Lane colors and the driving path's vertical gradient are constant on a
+  // scanline. Four coverage values and blends can be evaluated together.
+  if constexpr (!horizontal_gradient) {
+    const Pixels4 source = Pixels4{} + row_color;
+    for (; x0 + 4 <= x1; x0 += 4) {
+      Floats4 centers = Floats4{0.5f, 1.5f, 2.5f, 3.5f} + static_cast<float>(x0);
+      Pixels4 alpha = __builtin_convertvector(coverage(centers) * 255.0f + 0.5f, Pixels4);
+      blend_four(destination + x0, multiply(source, alpha));
+    }
+  }
   for (int x = x0; x < x1; ++x) {
     float center = x + 0.5f;
-    float entry = row_mask;
-    if (paint.screen_inverse > 0.0f) {
-      entry = std::min(entry, (center - paint.screen_left) * paint.screen_inverse);
-      entry = std::min(entry, (paint.screen_right - center) * paint.screen_inverse);
-    }
-    if (paint.start.x != 0.0f) entry = std::min(entry, start_row + paint.start.x * center);
-    if (paint.end.x != 0.0f) entry = std::min(entry, end_row + paint.end.x * center);
-    float side = 1.0f;
-    if (left_inverse > 0.0f) side = std::min(side, (center - left) * left_inverse);
-    if (right_inverse > 0.0f) side = std::min(side, (right - center) * right_inverse);
-    uint32_t a = opacity(std::max(0.0f, entry) * std::max(0.0f, side));
+    uint32_t a = opacity(coverage(center));
     if (a != 0) {
       uint32_t color = horizontal_gradient ? color_at(paint, row_t, center) : row_color;
       color = multiply(color, a);
@@ -245,25 +283,35 @@ void black_span(uint8_t *pixels, int count, uint32_t alpha) {
   }
 }
 
-}  // namespace
-
-// Optional entry point in the overlay library. The supplied buffer bounds are
-// the clip; the gradient coordinates are physical pixels relative to its top left.
-extern "C" int hood_fade(uint8_t *pixels, int width, int height, int64_t row_stride,
-                         float x, float y, float w, float h, int bottom_alpha) {
-  if (!valid_framebuffer(pixels, width, height, row_stride) || bottom_alpha < 0 || bottom_alpha > 255 ||
+// The supplied buffer bounds are the clip. Gradient coordinates are physical
+// pixels relative to its top left, even when the rectangle extends offscreen.
+int vertical_black_fade(uint8_t *pixels, int width, int height, int64_t row_stride,
+                        float x, float y, float w, float h, int top_alpha, int bottom_alpha) {
+  if (!valid_framebuffer(pixels, width, height, row_stride) || top_alpha < 0 || top_alpha > 255 || bottom_alpha < 0 || bottom_alpha > 255 ||
       !finite_coordinate(x) || !finite_coordinate(y) || !finite_coordinate(w) || !finite_coordinate(h) ||
       w < 0 || h < 0) return -1;
   const int left = first_pixel(x, 0, width), right = first_pixel(x + w, 0, width);
   const int top = first_pixel(y, 0, height), bottom = first_pixel(y + h, 0, height);
-  if (right <= left || bottom <= top || bottom_alpha == 0) return 0;
+  if (right <= left || bottom <= top || (bottom_alpha == 0 && top_alpha == 0)) return 0;
   for (int row = top; row < bottom; ++row) {
     // Raylib quantizes the pixel-center interpolation fraction to a byte first.
     uint32_t fraction = opacity((row + 0.5f - y) / h);
-    uint32_t alpha = (fraction * bottom_alpha + 127) / 255;
+    uint32_t alpha = ((255 - fraction) * top_alpha + fraction * bottom_alpha + 127) / 255;
     if (alpha != 0) black_span(pixels + row * row_stride + 4 * left, right - left, alpha);
   }
   return 0;
+}
+
+}  // namespace
+
+extern "C" int hood_fade(uint8_t *pixels, int width, int height, int64_t stride,
+                         float x, float y, float w, float h, int alpha) {
+  return vertical_black_fade(pixels, width, height, stride, x, y, w, h, 0, alpha);
+}
+
+extern "C" int header_fade(uint8_t *pixels, int width, int height, int64_t stride,
+                           float x, float y, float w, float h, int alpha) {
+  return vertical_black_fade(pixels, width, height, stride, x, y, w, h, alpha, 0);
 }
 
 // Check this before setting ctypes argument types: older libraries have no

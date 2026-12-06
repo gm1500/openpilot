@@ -9,7 +9,7 @@ def lead_fill_alpha(d_rel, v_rel):
   """The regular lead's distance/closing-speed red fill, over opaque yellow."""
   if d_rel >= 40.:
     return 0
-  return int(np.clip(255 * (1. - d_rel / 40. + max(0., -v_rel / 10.)), 0, 255))
+  return int(min(max(255 * (1. - d_rel / 40. + max(0., -v_rel / 10.)), 0.), 255.))
 
 
 def project_lead_bar(path, d_rel, y_rel, height, transform, edges=(-.9, .9), scale=1.):
@@ -22,17 +22,25 @@ def project_lead_bar(path, d_rel, y_rel, height, transform, edges=(-.9, .9), sca
   path_y = np.interp(x, path[:, 0], path[:, 1])
   y = path_y - path_y[0] - y_rel
   z = np.interp(x, path[:, 0], path[:, 2]) + height
-  corners = np.vstack((np.column_stack((x, y + edges[0], z)), np.column_stack((x, y + edges[1], z))[::-1]))
+  far_x, near_x = x
+  far_y, near_y = y
+  far_z, near_z = z
+  left, right = edges
+  corners = np.array(((far_x, far_y + left, far_z), (near_x, near_y + left, near_z),
+                      (near_x, near_y + right, near_z), (far_x, far_y + right, far_z)))
   pts = transform @ corners.T
   if not np.all(np.isfinite(pts)) or np.any(pts[2] <= 1e-6):
     return empty
   bar = (pts[:2] / pts[2]).T
 
-  far, near = bar[[0, 3]], bar[[1, 2]]
-  length = np.linalg.norm(near.mean(axis=0) - far.mean(axis=0))
+  far_left, near_left, near_right, far_right = bar
+  dx, dy = ((near_left + near_right) - (far_left + far_right)) * .5
+  length = math.hypot(dx, dy)
   if length <= 1e-6:
     return empty
-  bar[[1, 2]] = far + (near - far) * (np.clip(length, 3. * scale, 10. * scale) / length)
+  ratio = min(max(length, 3. * scale), 10. * scale) / length
+  bar[1] = far_left + (near_left - far_left) * ratio
+  bar[2] = far_right + (near_right - far_right) * ratio
   return bar.astype(np.float32)
 
 
@@ -51,19 +59,24 @@ def place_lead_bar(bar, rect, projected_path, clip_margin):
   scale = min(width / 1080., height / 540.)
   bar = bar.copy()
   bar[:, 1] += 11. * scale
-  if bar[:, 1].max() < ry:
+  bottom = bar[:, 1].max()
+  if bottom < ry:
     return None
-  bar[:, 1] -= max(0., bar[:, 1].max() - (ry + height))
+  if bottom > ry + height:
+    bar[:, 1] -= bottom - (ry + height)
 
   bounds = path_bounds_at_y(projected_path, float(bar[:, 1].mean()))
   if bounds is not None:
     # Scale the two cross-road edges about their own centers. Their taper, roll
     # and the lateral position of a lead on a curve survive a path-width change.
-    edge_x = bar[[[0, 3], [1, 2]], 0]
-    projected_width = np.abs(edge_x[:, 1] - edge_x[:, 0]).mean()
+    far_left, near_left, near_right, far_right = bar[:, 0]
+    projected_width = (abs(far_right - far_left) + abs(near_right - near_left)) * .5
     if projected_width > 1e-6:
-      centers = edge_x.mean(axis=1, keepdims=True)
-      bar[[[0, 3], [1, 2]], 0] = centers + (edge_x - centers) * ((bounds[1] - bounds[0]) / projected_width)
+      ratio = (bounds[1] - bounds[0]) / projected_width
+      far_center = (far_left + far_right) * .5
+      near_center = (near_left + near_right) * .5
+      bar[:, 0] = (far_center + (far_left - far_center) * ratio, near_center + (near_left - near_center) * ratio,
+                   near_center + (near_right - near_center) * ratio, far_center + (far_right - far_center) * ratio)
 
   # The camera scissor clips the original polygon cleanly at either side.
   if bar[:, 0].max() <= rx or bar[:, 0].min() >= rx + width:

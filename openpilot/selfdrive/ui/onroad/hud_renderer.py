@@ -8,6 +8,7 @@ from openpilot.selfdrive.ui.onroad.speed_limit import SpeedLimitButton
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.system.ui.lib.application import FontWeight, MousePos, font_fallback, gui_app
 from openpilot.system.ui.lib.multilang import tr
+from openpilot.system.ui.lib.overlay import draw_header_fade
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
 
@@ -37,8 +38,6 @@ class Colors:
   ENGAGED = rl.Color(128, 216, 166, 255)
   GREY = rl.Color(166, 166, 166, 255)
   WHITE_TRANSLUCENT = rl.Color(255, 255, 255, 200)
-  HEADER_GRADIENT_START = rl.Color(0, 0, 0, 114)
-  HEADER_GRADIENT_END = rl.BLANK
 
 
 UI_CONFIG = UIConfig()
@@ -139,15 +138,7 @@ class HudRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle) -> None:
     """Render HUD elements to the screen."""
-    # Draw the header background
-    rl.draw_rectangle_gradient_v(
-      int(rect.x),
-      int(rect.y),
-      int(rect.width),
-      UI_CONFIG.header_height,
-      COLORS.HEADER_GRADIENT_START,
-      COLORS.HEADER_GRADIENT_END,
-    )
+    draw_header_fade(rect, UI_CONFIG.header_height)
 
     self._draw_set_speed(rect)
 
