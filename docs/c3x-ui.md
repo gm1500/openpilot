@@ -95,3 +95,21 @@ withdrawal may fade only with fresh, valid inputs and no real lead. Stale data,
 calibration loss, a new lead, timing/drive resets, released brake holds and green
 withdrawal clear the cached presentation immediately. Animation never changes
 the planner or retains a control target.
+
+Model overlays fade in spatially over 64 pixels at the bottom and both side edges
+of the camera viewport, including road edges entering from either side. A near
+cap visible inside the viewport fades over 48 pixels along its ribbon. These
+reference distances scale with viewport height; they do not delay new model data
+or add a time-based appearance animation.
+
+The planned path's sides feather inward by the projected width of a nominal
+near-field lane stroke. The reference uses camera/ground-plane geometry at the
+viewport bottom, independently of lane probabilities, so confidence changes do
+not pulse the feather width. Its footprint and central colour/opacity gradients
+stay unchanged. Thin lane and road-edge strokes retain their width and use the
+entry fades. Both on-road layouts share the geometry, including offset viewports.
+
+The CPU renderer retains its native polygon fill for the interior and draws only
+fade bands as triangles. Geometry is cached between model/viewport changes; this
+adds no model inference or control work. Desktop raster timings are useful for
+comparisons but do not establish device frame-time or CPU-load guarantees.

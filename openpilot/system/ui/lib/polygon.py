@@ -67,3 +67,35 @@ def draw_polygon(origin_rect: rl.Rectangle, points: np.ndarray,
     rl.cpu.polygon(pts, *_gradient_ramp(gradient, origin_rect))
   elif color is not None:
     rl.cpu.polygon(pts, np.array([_pack(color)], np.uint32))
+
+
+def draw_faded_polygon(origin_rect: rl.Rectangle, points: np.ndarray, opacity: np.ndarray,
+                       color: Optional[rl.Color] = None, gradient: Gradient | None = None, core=()):  # noqa: UP045
+  """Draw an already tessellated overlay; opacity only reduces its original colour alpha."""
+  assert (color is not None) != (gradient is not None), "Either color or gradient must be provided"
+  if not len(points) and not core:
+    return
+  rl.cpu.target_raylib()
+  if gradient is not None:
+    ramp, tx, ty, t0 = _gradient_ramp(gradient, origin_rect)
+    for polygon in core:
+      rl.cpu.polygon(polygon, ramp, tx, ty, t0)
+    positions = np.clip(points[:, 0] * tx + points[:, 1] * ty + t0, 0., 1.)
+    colors = ramp[np.rint(positions * 255).astype(np.intp)].copy()
+  else:
+    packed = np.array([_pack(color)], dtype=np.uint32)
+    for polygon in core:
+      rl.cpu.polygon(polygon, packed)
+    colors = np.full(len(points), packed[0], dtype=np.uint32)
+  alpha = np.rint((colors >> 24) * opacity).astype(np.uint32)
+  colors = (colors & np.uint32(0x00ffffff)) | (alpha << 24)
+  if len(points):
+    rl.cpu.triangles(points, colors, rl.cpu.TRIANGLE_LIST)
+
+
+def gradient_y_stops(origin_rect: rl.Rectangle, gradient: Gradient) -> tuple[float, ...]:
+  """Screen coordinates of vertical gradient stops, using the same mapping as its raster ramp."""
+  _, tx, ty, t0 = _gradient_ramp(gradient, origin_rect)
+  if abs(tx) > 1e-6 or abs(ty) < 1e-9:
+    return ()
+  return tuple((min(max(float(stop), 0.), 1.) - t0) / ty for stop in gradient.stops[:len(gradient.colors)])

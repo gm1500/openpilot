@@ -8,11 +8,12 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import UIStatus, ui_state
 from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, rounded_triangle
 from openpilot.selfdrive.ui.onroad.lane_policy_style import boundary_colors
+from openpilot.selfdrive.ui.onroad.overlay_fade import nominal_lane_width, ribbon_parts
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
 from openpilot.selfdrive.ui.onroad.stop_bar import draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_animation import StopBarPresentation, stop_bar_fade_allowed
 from openpilot.system.ui.lib.application import gui_app, FontWeight
-from openpilot.system.ui.lib.polygon import draw_polygon, Gradient
+from openpilot.system.ui.lib.polygon import draw_faded_polygon, gradient_y_stops, Gradient
 from openpilot.system.ui.widgets import Widget
 
 CLIP_MARGIN = 500
@@ -31,6 +32,10 @@ STOCK_PATH_GRADIENT = Gradient(
 class ModelPoints:
   raw_points: np.ndarray = field(default_factory=lambda: np.empty((0, 3), dtype=np.float32))
   projected_points: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.float32))
+  fade_key: tuple | None = None
+  fade_core: list[np.ndarray] = field(default_factory=list)
+  fade_points: np.ndarray = field(default_factory=lambda: np.empty((0, 2), dtype=np.float32))
+  fade_opacity: np.ndarray = field(default_factory=lambda: np.empty(0, dtype=np.float32))
 
 
 @dataclass
@@ -277,7 +282,7 @@ class ModelRenderer(Widget):
           color = styles[i - 1][0] or color
         elif ui_state.lane_policy_line_color is not None:
           color = ui_state.lane_policy_line_color
-      draw_polygon(self._rect, lane_line.projected_points, rl.Color(*color, int(alpha * 255)))
+      self._draw_overlay(lane_line, rl.Color(*color, int(alpha * 255)))
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
@@ -285,18 +290,34 @@ class ModelRenderer(Widget):
 
       alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0)
       color = rl.Color(255, 0, 0, int(alpha * 255))
-      draw_polygon(self._rect, road_edge.projected_points, color)
+      self._draw_overlay(road_edge, color)
 
   def _draw_path(self):
     if not self._path.projected_points.size:
       return
 
     if not ui_state.has_longitudinal_control:
-      draw_polygon(self._rect, self._path.projected_points, gradient=STOCK_PATH_GRADIENT)
+      self._draw_overlay(self._path, gradient=STOCK_PATH_GRADIENT, feather=True)
     elif len(self._path_gradient.colors) > 1:
-      draw_polygon(self._rect, self._path.projected_points, gradient=self._path_gradient)
+      self._draw_overlay(self._path, gradient=self._path_gradient, feather=True)
     else:
-      draw_polygon(self._rect, self._path.projected_points, rl.Color(255, 255, 255, 30))
+      self._draw_overlay(self._path, rl.Color(255, 255, 255, 30), feather=True)
+
+  def _draw_overlay(self, overlay: ModelPoints, color=None, *, gradient=None, feather=False):
+    rect = (self._rect.x, self._rect.y, self._rect.width, self._rect.height)
+    offset = self._draw_offset()
+    scale = self._rect.height / 1080.
+    feather_px = nominal_lane_width(self._car_space_transform, rect, self._path_offset_z,
+                                   max(self.LANE_LINE_WIDTHS), offset) if feather else 0.
+    # Path gradients are vertical. Splitting at their stops keeps the same colour
+    # transitions when the CPU rasterizer interpolates the triangle vertices.
+    gradient_y = gradient_y_stops(self._rect, gradient) if gradient else ()
+    key = (id(overlay.projected_points), rect, tuple(offset), feather_px, gradient_y)
+    if overlay.fade_key != key:
+      overlay.fade_core, overlay.fade_points, overlay.fade_opacity = ribbon_parts(overlay.projected_points + offset, rect, feather_px,
+                                                                                64. * scale, 48. * scale, gradient_y)
+      overlay.fade_key = key
+    draw_faded_polygon(self._rect, overlay.fade_points, overlay.fade_opacity, color, gradient, overlay.fade_core)
 
   def _draw_lead_indicator(self):
     # Draw lead vehicles if available
