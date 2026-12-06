@@ -1,49 +1,84 @@
+from types import SimpleNamespace as NS
+
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.ui.onroad.lead_geometry import lead_bar_polygon, lead_fill_alpha
+from openpilot.selfdrive.ui.onroad.lead_bar_geometry import path_bounds_at_y
+from openpilot.selfdrive.ui.onroad.lead_geometry import lead_fill_alpha, place_lead_bar, project_lead_bar
 
 
 PATH = np.array(((150., 500.), (450., 200.), (650., 200.), (950., 500.)))
 RECT = (30., 20., 1080., 540.)
+CLIP_MARGIN = 500
+ROAD = np.array(((0., 0., 0.), (100., 0., 0.)))
+CAMERA = np.array(((550., 900., 0.), (250., 0., 900.), (1., 0., 0.)))
 
 
-def test_bar_uses_path_width_at_displayed_row_and_preserves_real_lead_position():
-  bar = lead_bar_polygon((710., 350.), RECT, PATH, 100.)
-  assert np.ptp(bar[:, 0]) == pytest.approx(500.)
-  assert bar[:, 0].mean() == pytest.approx(710.)
-  assert bar[:, 1].mean() == pytest.approx(350.)
-  assert np.ptp(bar[:, 1]) == pytest.approx(10.)
+def edge_widths(bar):
+  return abs(bar[3, 0] - bar[0, 0]), abs(bar[2, 0] - bar[1, 0])
+
+
+def test_comma_four_ground_projection_interpolates_grade_and_follows_a_curved_road():
+  path = np.array(((0., -2., -.5), (20., 4., 1.), (60., 11., 3.)))
+  # 20 m is the far edge. The native quarter-range lookback puts the near edge at 15 m.
+  far = np.array(((20., -2.9, 2.5), (20., -1.1, 2.5)))
+  near = np.array(((15., -4.4, 2.125), (15., -2.6, 2.125)))
+  def project(corners):
+    camera = corners @ CAMERA.T
+    return camera[:, :2] / camera[:, 2:]
+  far, near = project(far), project(near)
+  length = np.linalg.norm(near.mean(axis=0) - far.mean(axis=0))
+  expected_near = far + (near - far) * 10. / length
+  bar = project_lead_bar(path, 20., 2., 1.5, CAMERA)
+  np.testing.assert_allclose(bar[[0, 3]], far)
+  np.testing.assert_allclose(bar[[1, 2]], expected_near)
+
+
+def test_bar_uses_lowered_row_path_width_preserving_lead_position_and_taper():
+  ground = project_lead_bar(ROAD, 15., -2., 1.5, CAMERA)
+  bar = place_lead_bar(ground, RECT, PATH, CLIP_MARGIN)
+  far_width, near_width = edge_widths(bar)
+  assert near_width > far_width
+  assert near_width / far_width == pytest.approx(edge_widths(ground)[1] / edge_widths(ground)[0])
+  left, right = path_bounds_at_y(PATH, bar[:, 1].mean())
+  assert (far_width + near_width) / 2 == pytest.approx(right - left)
+  for edge in ([0, 3], [1, 2]):
+    assert bar[edge, 0].mean() == pytest.approx(ground[edge, 0].mean())
+  np.testing.assert_allclose(bar[:, 1], ground[:, 1] + 11.)
+  assert bar[:, 1].min() > 250. + 900. * 1.5 / 15.
 
 
 def test_close_lead_width_is_sampled_after_bottom_clamp():
   path = np.array(((100., 560.), (400., 200.), (600., 200.), (1000., 560.)))
-  bar = lead_bar_polygon((550., 900.), RECT, path, 100.)
-  assert bar[:, 1].mean() == pytest.approx(555.)
-  assert np.ptp(bar[:, 0]) == pytest.approx(200. + 700. * 355. / 360.)
+  bar = place_lead_bar(project_lead_bar(ROAD, 3., 0., 1.5, CAMERA), RECT, path, CLIP_MARGIN)
+  assert bar[:, 1].max() == pytest.approx(560.)
+  left, right = path_bounds_at_y(path, bar[:, 1].mean())
+  assert np.mean(edge_widths(bar)) == pytest.approx(right - left)
+  assert edge_widths(bar)[0] < edge_widths(bar)[1]
+  assert place_lead_bar(project_lead_bar(ROAD, .5, 0., 1.5, CAMERA), RECT, path, CLIP_MARGIN) is None
 
 
-def test_second_lead_beyond_shortened_path_uses_projected_width():
-  bar = lead_bar_polygon((550., 150.), RECT, PATH, 80.)
-  assert np.ptp(bar[:, 0]) == pytest.approx(80.)
-  assert bar[:, 1].mean() == pytest.approx(150.)
+def test_second_lead_beyond_shortened_path_uses_ground_perspective_width():
+  path = np.array(((300., 500.), (450., 400.), (650., 400.), (800., 500.)))
+  ground = project_lead_bar(ROAD, 40., 0., 1.5, CAMERA)
+  bar = place_lead_bar(ground, RECT, path, CLIP_MARGIN)
+  np.testing.assert_allclose(bar[:, 0], ground[:, 0])
+  assert edge_widths(bar)[0] < edge_widths(bar)[1]
 
 
-def test_side_clipping_respects_viewport_origin():
-  bar = lead_bar_polygon((40., 350.), RECT, PATH, 100.)
-  assert bar[:, 0].min() == RECT[0]
-  assert bar[:, 0].max() == pytest.approx(290.)
-  assert lead_bar_polygon((-500., 350.), RECT, PATH, 100.) is None
+def test_partial_side_clip_preserves_taper_for_the_camera_scissor():
+  ground = project_lead_bar(ROAD, 15., 8., 1.5, CAMERA)
+  bar = place_lead_bar(ground, RECT, PATH, CLIP_MARGIN)
+  assert bar[:, 0].min() < RECT[0] < bar[:, 0].max()
+  assert place_lead_bar(ground - (1000., 0.), RECT, PATH, CLIP_MARGIN) is None
+  assert place_lead_bar(ground - (0., 1000.), RECT, PATH, CLIP_MARGIN) is None
 
 
-@pytest.mark.parametrize('point,width', [((np.nan, 300.), 100.), ((500., np.inf), 100.), ((500., 150.), 0.), ((500., 0.), 100.)])
-def test_invalid_projection_does_not_draw(point, width):
-  assert lead_bar_polygon(point, RECT, PATH, width) is None
-
-
-def test_valid_path_cross_section_does_not_require_a_fallback_projection():
-  bar = lead_bar_polygon((710., 350.), RECT, PATH, 0.)
-  assert np.ptp(bar[:, 0]) == pytest.approx(500.)
+@pytest.mark.parametrize('distance,lateral,transform', [(np.nan, 0., CAMERA), (-1., 0., CAMERA), (0., 0., CAMERA),
+                                                      (15., np.inf, CAMERA), (15., 0., -CAMERA), (15., 0., np.zeros((3, 3)))])
+def test_invalid_projection_does_not_draw(distance, lateral, transform):
+  ground = project_lead_bar(ROAD, distance, lateral, 1.5, transform)
+  assert place_lead_bar(ground, RECT, PATH, CLIP_MARGIN) is None
 
 
 def test_real_lead_keeps_distance_and_closing_speed_red_cue():
@@ -52,17 +87,24 @@ def test_real_lead_keeps_distance_and_closing_speed_red_cue():
   assert lead_fill_alpha(30., -5.) > lead_fill_alpha(30., 0.)
 
 
-def test_renderer_builds_flat_bar_fans_with_existing_red_cue():
+def test_renderer_draws_both_trapezoids_with_existing_palette_and_red_cue(monkeypatch):
   import raylib_nb as rl
   from openpilot.selfdrive.ui.onroad.model_renderer import ModelPoints, ModelRenderer
 
   renderer = ModelRenderer.__new__(ModelRenderer)
-  renderer._path = ModelPoints(projected_points=PATH)
-  lead = renderer._update_lead_vehicle(20., -2., (710., 350.), rl.Rectangle(*RECT), 100.)
-  assert len(lead.outline) == len(lead.fill) == 6
-  assert np.ptp(np.asarray(lead.outline)[:, 0]) == pytest.approx(500.)
-  assert np.ptp(np.asarray(lead.outline)[:, 1]) == pytest.approx(10.)
-  assert lead.fill_alpha == lead_fill_alpha(20., -2.)
+  renderer._rect = rl.Rectangle(*RECT)
+  renderer._path = ModelPoints(raw_points=ROAD, projected_points=PATH)
+  renderer._car_space_transform = CAMERA
+  renderer._path_offset_z = 1.5
+  radar = NS(leadOne=NS(present=True, dRel=15., vRel=-2., yRel=-2.), leadTwo=NS(present=True, dRel=45., vRel=0., yRel=0.))
+  renderer._update_leads(radar)
+  draws = []
+  monkeypatch.setattr(rl, 'draw_triangle_fan', lambda vertices, _, c: draws.append((vertices, (c.r, c.g, c.b, c.a))))
+  renderer._draw_lead_indicator()
+  assert [color for _, color in draws] == [(218, 202, 37, 255), (201, 34, 49, lead_fill_alpha(15., -2.)), (218, 202, 37, 255)]
+  first = np.array(draws[0][0])[1:-1]
+  assert len(np.unique(first[:, 0])) == 4
+  assert first[:, 1].min() > 250. + 900. * 1.5 / 15.
 
 
 def test_path_gets_equal_start_and_end_fades_without_fading_lane_tips(monkeypatch):

@@ -22,6 +22,8 @@ class UIConfig:
   button_size: int = 192
   set_speed_width: int = 180
   set_speed_height: int = 204
+  current_speed_width: int = 400
+  current_speed_height: int = 260
 
 
 @dataclass(frozen=True)
@@ -38,11 +40,43 @@ class Colors:
   WHITE_TRANSLUCENT = rl.Color(255, 255, 255, 200)
   HEADER_GRADIENT_START = rl.Color(0, 0, 0, 114)
   HEADER_GRADIENT_END = rl.BLANK
+  SPEED_BOX = rl.Color(255, 255, 255, 90)
+  SPEED_BOX_HIDDEN = rl.Color(255, 255, 255, 48)
 
 
 UI_CONFIG = UIConfig()
 FONT_SIZES = FontSizes()
 COLORS = Colors()
+
+
+class CurrentSpeedButton(Widget):
+  def __init__(self):
+    super().__init__()
+    self.speed = 0.0
+    self._hidden = ui_state.params.get_bool("HudSpeedHidden")
+    self._font_bold = gui_app.font(FontWeight.BOLD)
+    self._font_medium = gui_app.font(FontWeight.MEDIUM)
+    self._click_delay = 0.2  # consume taps even if press and release arrive in one frame
+    self.set_click_callback(self._toggle)
+
+  def _toggle(self):
+    self._hidden = not self._hidden
+    ui_state.params.put_bool("HudSpeedHidden", self._hidden, block=True)
+
+  def _render(self, rect: rl.Rectangle) -> None:
+    rl.draw_rectangle_rounded_lines_ex(rect, 0.15, 8, 3, COLORS.SPEED_BOX_HIDDEN if self._hidden else COLORS.SPEED_BOX)
+    if self._hidden:
+      return
+
+    speed_text = str(round(self.speed))
+    speed_size = measure_text_cached(self._font_bold, speed_text, FONT_SIZES.current_speed)
+    speed_pos = rl.Vector2(rect.x + (rect.width - speed_size.x) / 2, rect.y + 92 - speed_size.y / 2)
+    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, COLORS.WHITE)
+
+    unit_text = tr("km/h") if ui_state.is_metric else tr("mph")
+    unit_size = measure_text_cached(self._font_medium, unit_text, FONT_SIZES.speed_unit)
+    unit_pos = rl.Vector2(rect.x + (rect.width - unit_size.x) / 2, rect.y + 202 - unit_size.y / 2)
+    rl.draw_text_ex(self._font_medium, unit_text, unit_pos, FONT_SIZES.speed_unit, 0, COLORS.WHITE_TRANSLUCENT)
 
 
 class HudRenderer(Widget):
@@ -54,9 +88,7 @@ class HudRenderer(Widget):
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
 
-    self._font_bold: rl.Font = gui_app.font(FontWeight.BOLD)
-    self._font_medium: rl.Font = gui_app.font(FontWeight.MEDIUM)
-
+    self._current_speed_button = self._child(CurrentSpeedButton())
     self._speed_limit_button = self._child(SpeedLimitButton())
     self._gap_lane_button = self._child(GapLaneButton())
     self._e2e_button = self._child(E2EButton())
@@ -98,7 +130,9 @@ class HudRenderer(Widget):
 
     self._draw_set_speed(rect)
 
-    self._draw_current_speed(rect)
+    self._current_speed_button.speed = self.speed
+    self._current_speed_button.render(rl.Rectangle(rect.x + (rect.width - UI_CONFIG.current_speed_width) / 2, rect.y + 58,
+                                                  UI_CONFIG.current_speed_width, UI_CONFIG.current_speed_height))
 
     lane_icon_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
     lane_icon_y = rect.y + rect.height - UI_CONFIG.border_size - UI_CONFIG.button_size
@@ -106,7 +140,8 @@ class HudRenderer(Widget):
     self._e2e_button.render(rl.Rectangle(lane_icon_x, rect.y + UI_CONFIG.border_size, UI_CONFIG.button_size, UI_CONFIG.button_size))
 
   def user_interacting(self) -> bool:
-    return self._gap_lane_button.is_pressed or self._speed_limit_button.is_pressed or self._e2e_button.is_pressed
+    return (self._current_speed_button.is_pressed or self._gap_lane_button.is_pressed or
+            self._speed_limit_button.is_pressed or self._e2e_button.is_pressed)
 
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
     set_color = COLORS.GREY
@@ -116,15 +151,3 @@ class HudRenderer(Widget):
     self._speed_limit_button.set_speed = self.set_speed if self.is_cruise_set else None
     self._speed_limit_button.set_color = set_color
     self._speed_limit_button.render(sign)
-
-  def _draw_current_speed(self, rect: rl.Rectangle) -> None:
-    """Draw the current vehicle speed and unit."""
-    speed_text = str(round(self.speed))
-    speed_text_size = measure_text_cached(self._font_bold, speed_text, FONT_SIZES.current_speed)
-    speed_pos = rl.Vector2(rect.x + rect.width / 2 - speed_text_size.x / 2, 180 - speed_text_size.y / 2)
-    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, COLORS.WHITE)
-
-    unit_text = tr("km/h") if ui_state.is_metric else tr("mph")
-    unit_text_size = measure_text_cached(self._font_medium, unit_text, FONT_SIZES.speed_unit)
-    unit_pos = rl.Vector2(rect.x + rect.width / 2 - unit_text_size.x / 2, 290 - unit_text_size.y / 2)
-    rl.draw_text_ex(self._font_medium, unit_text, unit_pos, FONT_SIZES.speed_unit, 0, COLORS.WHITE_TRANSLUCENT)
