@@ -409,10 +409,12 @@ class OnboardingWindow(Widget):
 
   def _on_terms_accepted(self):
     ui_state.params.put("HasAcceptedTerms", terms_version, block=True)
+    self._accepted_terms = True
     gui_app.push_widget(self._training_guide)
 
   def _on_completed_training(self):
     ui_state.params.put("CompletedTrainingVersion", training_version, block=True)
+    self._training_done = True
     self.close()
 
   def _render(self, _):
