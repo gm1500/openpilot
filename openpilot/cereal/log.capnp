@@ -887,6 +887,21 @@ struct SelfdriveState {
 }
 
 struct ControlsState @0x97ff69c53601abf1 {
+  gradeCompensation @67 :GradeCompensation;
+
+  struct GradeCompensation {
+    estimateAccel @0 :Float32; # signed gravity feedforward, m/s^2; shadow when disabled
+    estimateValid @1 :Bool;
+    ready @2 :Bool;
+    pitchBias @3 :Float32; # calibrated pitch minus GPS road angle, radians
+    gpsAccel @4 :Float32;
+    reason @5 :Text;
+    sampleCount @6 :UInt32;
+    enabled @7 :Bool;
+    appliedAccel @8 :Float32;
+    integralTransfer @9 :Float32;
+  }
+
   longitudinalPlanMonoTime @28 :UInt64;
   lateralPlanMonoTime @50 :UInt64;
 
