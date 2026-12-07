@@ -117,7 +117,9 @@ class SpeedLimitButton(Widget):
       self._pulse_since = now
     self._pulse_limit = speed_limit
     elapsed = None if self._pulse_since is None else now - self._pulse_since
+    # Recovery can keep the controller's E2E request latched until SET is applied.
+    # A fresh current or preview limit is already available to display during that wait.
     draw_speed_limit(rect, speed_limit, self.set_speed, ui_state.is_metric, self.set_color, state, elapsed,
                      advisory=advisory,
                      zone_type='none' if candidate is not None else str(getattr(ui_state.sm['mapSpeedLimit'], 'zoneType', 'none')),
-                     e2e_override=candidate is None and ui_state.map_cruise_e2e and ui_state.map_cruise_enabled and ui_state.map_cruise_supported)
+                     e2e_override=speed_limit is None and ui_state.map_cruise_e2e and ui_state.map_cruise_enabled and ui_state.map_cruise_supported)

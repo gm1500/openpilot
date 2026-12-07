@@ -45,6 +45,17 @@ outlier is skipped for at most 100 ms without updating the filter or reference;
 sustained outliers are rejected. Applied ordinary force changes are limited to
 0.1 m/s^3. Availability blends over five seconds.
 
+An already qualified reference can also survive a brief body-motion episode,
+including trailing observation outliers, within a fixed 250 ms interval. Every
+rejected sample is discarded and the full two-second qualification restarts;
+the first recovery sample must be newer than the rejected publication. Clean
+samples between rejections do not extend the interval. Further body-motion or
+observation-range rejection beyond that interval, before successful
+requalification, invalidates the reference. Motion during initial startup also
+invalidates it. Sensor ordering and the calibration anchor remain
+checked throughout recovery. Hard sensor, time, calibration and permission
+faults still invalidate the reference immediately.
+
 Trusted sensor gaps and low-speed transitions can transfer existing force to the
 integral. After two seconds without usable observations, filter history and
 qualification restart, but the original reference and calibration anchor remain.

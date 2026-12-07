@@ -28,10 +28,11 @@ The current upstream CPU camera renderer is retained, without the former EGL
 texture crossfade. Brief invalid inputs retain the current request; offroad resets
 it. The same framing policy applies to comma 4.
 
-The planned path fades over 12% of the camera viewport height at both its near
-start and far end, including its bottom entry. This is longer than 10% of the full display height in
-the normal onroad layouts. Lane lines and road edges also fade at their near
-ends and where they enter the bottom or sides of the viewport. These are spatial
+The planned path, lane lines and road edges fade across the bottom quarter of
+the camera viewport and at its left and right boundaries. The full-width dark
+bottom shade is removed, leaving the camera image unchanged outside the road
+ribbons. The path retains its far-end fade over 12% of the viewport height;
+lane lines and road edges do not receive extra endpoint fades. These are spatial
 opacity fades, with no time delay before a newly detected line appears.
 
 Path sides fade inward over the projected width of a nominal full-confidence

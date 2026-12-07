@@ -52,7 +52,7 @@ struct OpacityPlane {
 };
 
 // A cap's opacity increases perpendicular to its edge, toward the ribbon's
-// interior. Duplicate projected rows are skipped when finding that direction.
+// interior. Duplicate and almost-tangent rows cannot reliably pick that side.
 OpacityPlane cap_plane(const Point *points, int count, int row, int step, float fade_width, float scale) {
   OpacityPlane plane;
   if (fade_width <= 0.0f) return plane;
@@ -67,7 +67,10 @@ OpacityPlane cap_plane(const Point *points, int count, int row, int step, float 
     for (int i = row + step; i >= 0 && i < count / 2 && direction == 0.0f; i += step) {
       float dx = (points[i].x + points[count - 1 - i].x) * 0.5f - center.x;
       float dy = (points[i].y + points[count - 1 - i].y) * 0.5f - center.y;
-      direction = nx * dx + ny * dy;
+      float candidate = nx * dx + ny * dy;
+      // Coordinates are already scaled: require half a physical pixel of
+      // normal separation so subpixel curvature cannot flip the entire fade.
+      if (std::abs(candidate) >= 0.5f * length) direction = candidate;
     }
     if (direction != 0.0f) {
       float factor = std::copysign(1.0f, direction) / (length * fade_width * scale);

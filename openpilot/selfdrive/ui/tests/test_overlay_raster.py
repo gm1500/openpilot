@@ -162,6 +162,25 @@ class TestOverlayRaster(unittest.TestCase):
     self.assertEqual(self.draw(points, end=40., cap=35., feather=20.), 0)
     np.testing.assert_array_equal(self.image, expected)
 
+  def test_subpixel_cap_tangent_cannot_reverse_the_fade(self):
+    # The adjacent row's center is 0.4 physical pixels beyond the cap even
+    # though its left edge still approaches it. This can occur on road crests:
+    # choosing that almost-tangent row flips the fade away from the whole path.
+    points = np.array([[80, 250], [80, 40.01], [80, 40],
+                       [240, 40], [240, 39.19], [240, 250]], np.float32)
+    for scale in (.5, 1., 2.):
+      for cap in ('near', 'far'):
+        with self.subTest(scale=scale, cap=cap):
+          self.image[:, :, :3] = 0
+          ribbon = points if cap == 'far' else np.concatenate((points[:3][::-1], points[3:][::-1]))
+          # Keep the same physical geometry and fade length at each UI scale.
+          fades = {'end': 40. / scale} if cap == 'far' else {'cap': 40. / scale}
+          self.assertEqual(self.draw(ribbon / scale, scale=scale, clip=(0., 0., 360. / scale, 270. / scale), **fades), 0)
+          self.assertLess(self.image[40, 160, 0], 10)
+          self.assertTrue(120 < self.image[60, 160, 0] < 140)
+          self.assertEqual(self.image[80, 160, 0], 255)
+          self.assertEqual(self.image[200, 160, 0], 255)
+
   def test_overlapping_start_end_fades_do_not_multiply_twice(self):
     points = np.array([[80, 150], [80, 100], [240, 100], [240, 150]], np.float32)
     self.assertEqual(self.draw(points, cap=40., end=40., feather=20.), 0)
