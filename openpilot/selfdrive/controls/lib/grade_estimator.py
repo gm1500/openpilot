@@ -41,7 +41,8 @@ class GradeEstimate:
   def retain_on_loss(self) -> bool:
     # Restarting qualification does not change the observation's coordinates.
     # The caller keeps the reference and tracks transferred force until recovery.
-    return self.reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed", "observation_outlier", "qualifying")
+    return self.reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed",
+                           "observation_outlier", "body_motion_transient", "qualifying")
 
 
 class GradeEstimator:
@@ -50,6 +51,10 @@ class GradeEstimator:
   MAX_WHEEL_ACCEL = 3.0
   MAX_PITCH_RATE = 0.1  # rad/s; substantial body motion is not useful terrain evidence
   OUTLIER_BRIDGE_TIME = 0.1  # brief vibration spikes cannot establish a new reference
+  # A qualified reference survives a short body-motion episode, including its
+  # trailing force outliers. This covers a single impact, not sustained motion;
+  # the full ordinary qualification must then complete before estimates are valid.
+  BODY_TRANSIENT_TIME = 0.25
   IMU_MAX_AGE = 0.1
   CAR_MAX_AGE = 0.1
   POSE_MAX_AGE = 0.3
@@ -72,20 +77,53 @@ class GradeEstimator:
     self._last_accel_time: float | None = None
     self._last_gyro_time: float | None = None
     self._mount_pitch: float | None = None
+    self._body_transient_since: float | None = None
+    self._body_accel_time: float | None = None
+    self._body_gyro_time: float | None = None
     self.estimate = GradeEstimate()
 
   def _reset(self, *, preserve_reference: bool = False):
+    if preserve_reference and self._body_transient_since is not None:
+      # Qualification resets must not discard sensor ordering within an episode.
+      if self._last_accel_time is not None:
+        self._body_accel_time = max(self._body_accel_time or self._last_accel_time, self._last_accel_time)
+      if self._last_gyro_time is not None:
+        self._body_gyro_time = max(self._body_gyro_time or self._last_gyro_time, self._last_gyro_time)
     if not preserve_reference:
       # The mount anchor survives soft resets, so a hard fault still invalidates
       # the caller's reference even after filter history/readiness were cleared.
       if self._sample_count or self._ready or self._mount_pitch is not None:
         self._epoch += 1
       self._mount_pitch = None
+      self._clear_body_transient()
     self._ready = False
     self._sample_count = 0
     self._first_sample_time = None
     self._last_accel_time = None
     self._last_gyro_time = None
+
+  def _clear_body_transient(self):
+    self._body_transient_since = None
+    self._body_accel_time = None
+    self._body_gyro_time = None
+
+  def _body_transient(self, s: GradeInputs, reason: str) -> GradeEstimate:
+    if self._body_transient_since is None:
+      if not self._ready:
+        return self._hard_invalid(reason)
+      self._body_transient_since = s.now
+    if s.now - self._body_transient_since > self.BODY_TRANSIENT_TIME:
+      return self._hard_invalid(reason)
+
+    # Reject the entire observation and require fresh continuous qualification.
+    # The episode deadline survives clean samples and qualification restarts.
+    self._reset(preserve_reference=True)
+    # A later gyro publication cannot rehabilitate the accelerometer sample
+    # rejected here. Recovery starts strictly after the rejected publication.
+    self._body_accel_time = s.accel_time
+    self._body_gyro_time = s.gyro_time
+    self._invalid_since = None
+    return self._result(False, "body_motion_transient" if reason == "body_motion" else "observation_outlier")
 
   def _result(self, valid: bool, reason: str) -> GradeEstimate:
     self.estimate = GradeEstimate(self._accel, valid, self._ready, self._raw_accel,
@@ -125,19 +163,23 @@ class GradeEstimator:
       return self._hard_invalid("invalid_car")
     if s.pose_time > s.now:
       return self._hard_invalid("invalid_pose")
-    if self._last_accel_time is not None and s.accel_time < self._last_accel_time:
+    accel_anchor = self._last_accel_time if self._last_accel_time is not None else self._body_accel_time
+    gyro_anchor = self._last_gyro_time if self._last_gyro_time is not None else self._body_gyro_time
+    if accel_anchor is not None and s.accel_time < accel_anchor:
       return self._hard_invalid("accel_reordered")
-    if self._last_gyro_time is not None and s.gyro_time < self._last_gyro_time:
+    if gyro_anchor is not None and s.gyro_time < gyro_anchor:
       return self._hard_invalid("gyro_reordered")
     if self._mount_pitch is not None and abs(s.mount_pitch - self._mount_pitch) > 0.01:
       return self._hard_invalid("calibration_changed")
     if s.pedals_pressed or s.esp_active:
       return self._hard_invalid("driver_or_esp")
     if abs(s.pitch_rate) > self.MAX_PITCH_RATE or abs(s.a_ego) > self.MAX_WHEEL_ACCEL:
-      return self._hard_invalid("body_motion")
+      return self._body_transient(s, "body_motion")
     raw_accel = s.specific_force - s.a_ego
     self._raw_accel = raw_accel
     if abs(raw_accel) > self.MAX_OBSERVATION:
+      if self._body_transient_since is not None:
+        return self._body_transient(s, "observation_range")
       if self._ready:
         if self._invalid_since is None:
           self._invalid_since = s.now
@@ -155,6 +197,10 @@ class GradeEstimator:
         return self._unavailable(s.now, reason)
     if s.v_ego < self.MIN_SPEED:
       return self._unavailable(s.now, "low_speed")
+
+    if self._body_transient_since is not None and self._last_accel_time is None and s.accel_time == self._body_accel_time:
+      # Recovery needs new evidence after the last rejected or accepted sample.
+      return self._result(False, "qualifying")
 
     if self._last_accel_time is not None:
       gap = s.accel_time - self._last_accel_time
@@ -187,4 +233,5 @@ class GradeEstimator:
     if (self._first_sample_time is not None and s.accel_time - self._first_sample_time >= self.QUALIFY_TIME and
         self._sample_count >= self.QUALIFY_SAMPLES):
       self._ready = True
+      self._clear_body_transient()
     return self._result(self._ready, "valid" if self._ready else "qualifying")

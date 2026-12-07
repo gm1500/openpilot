@@ -21,7 +21,8 @@ def run(estimator, start=10.0, duration=3.0, dt=0.01, **kwargs):
 
 class TestGradeEstimator(unittest.TestCase):
   def test_loss_retention_policy_survives_readiness_reset(self):
-    for reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed", "observation_outlier", "qualifying"):
+    for reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed",
+                   "observation_outlier", "body_motion_transient", "qualifying"):
       self.assertTrue(GradeEstimate(ready=False, reason=reason).retain_on_loss)
     for reason in ("invalid_imu", "invalid_pose", "observation_range", "driver_or_esp", "calibration_changed"):
       self.assertFalse(GradeEstimate(ready=True, reason=reason).retain_on_loss)
@@ -115,9 +116,8 @@ class TestGradeEstimator(unittest.TestCase):
         again = estimator.update(sample(13.01, **fields))
         self.assertEqual(again.epoch, result.epoch)
 
-  def test_driver_slip_and_large_body_motion_reset(self):
-    cases = [{"pedals_pressed": True}, {"esp_active": True}, {"pitch_rate": 0.101},
-             {"a_ego": 3.1, "specific_force": 3.5}]
+  def test_driver_and_slip_reset(self):
+    cases = [{"pedals_pressed": True}, {"esp_active": True}]
     for fields in cases:
       with self.subTest(fields=fields):
         estimator = GradeEstimator()
@@ -130,6 +130,176 @@ class TestGradeEstimator(unittest.TestCase):
         self.assertFalse(recovering.valid)
         recovered = run(estimator, start=14.01, duration=2.0)
         self.assertTrue(recovered.valid)
+
+  def test_qualified_body_motion_rejects_samples_and_requalifies_same_reference(self):
+    for fields in ({"pitch_rate": 0.101}, {"a_ego": 3.1, "specific_force": 3.5}):
+      with self.subTest(fields=fields):
+        estimator = GradeEstimator()
+        initial = run(estimator)
+        for i in range(11):
+          rejected = estimator.update(sample(13.0 + i * .01, **fields))
+          self.assertFalse(rejected.valid)
+          self.assertFalse(rejected.ready)
+          self.assertTrue(rejected.retain_on_loss)
+          self.assertEqual(rejected.reason, "body_motion_transient")
+          self.assertEqual(rejected.epoch, initial.epoch)
+          self.assertEqual(rejected.accel, initial.accel)
+          self.assertEqual(rejected.sample_count, 0)
+        clean = run(estimator, start=13.11, duration=2.0, specific_force=.7)
+        self.assertFalse(clean.valid)
+        self.assertEqual(clean.epoch, initial.epoch)
+        recovered = estimator.update(sample(15.12, specific_force=.7))
+        self.assertTrue(recovered.valid)
+        self.assertEqual(recovered.epoch, initial.epoch)
+        self.assertAlmostEqual(recovered.accel, .7)
+
+  def test_body_motion_with_trailing_outlier_requires_continuous_requalification(self):
+    estimator = GradeEstimator()
+    initial = run(estimator)
+    # Recorded pattern: brief motion, two high but in-range samples, then an
+    # outlier. Neither intermediate acceptance nor filter reset renews the lease.
+    run(estimator, start=13.0, duration=.11, pitch_rate=.106)
+    run(estimator, start=13.11, duration=.02, specific_force=1.4)
+    rejected = estimator.update(sample(13.13, specific_force=2.4))
+    self.assertEqual(rejected.reason, "observation_outlier")
+    self.assertFalse(rejected.ready)
+    self.assertEqual(rejected.sample_count, 0)
+    self.assertEqual(rejected.epoch, initial.epoch)
+    self.assertTrue(rejected.retain_on_loss)
+    early = run(estimator, start=13.14, duration=2.0, specific_force=.7)
+    self.assertFalse(early.valid)
+    recovered = estimator.update(sample(15.15, specific_force=.7))
+    self.assertTrue(recovered.valid)
+    self.assertEqual(recovered.epoch, initial.epoch)
+    self.assertAlmostEqual(recovered.accel, .7)
+
+  def test_body_episode_deadline_is_fixed_through_clean_samples(self):
+    for fields, reason in (({"pitch_rate": .106}, "body_motion"), ({"specific_force": 2.4}, "observation_range")):
+      with self.subTest(reason=reason):
+        estimator = GradeEstimator()
+        initial = run(estimator, start=13., duration=3.)
+        estimator.update(sample(16., pitch_rate=.106))
+        run(estimator, start=16.01, duration=.24)
+        boundary = estimator.update(sample(16.25, **fields))
+        self.assertEqual(boundary.epoch, initial.epoch)
+        self.assertTrue(boundary.retain_on_loss)
+        late = estimator.update(sample(16.250001, **fields))
+        self.assertEqual(late.reason, reason)
+        self.assertEqual(late.epoch, initial.epoch + 1)
+        self.assertFalse(late.retain_on_loss)
+
+  def test_prior_isolated_outliers_do_not_consume_body_episode_budget(self):
+    estimator = GradeEstimator()
+    initial = run(estimator)
+    estimator.update(sample(13., specific_force=2.4))
+    run(estimator, start=13.01, duration=.13)
+    run(estimator, start=13.14, duration=.04, specific_force=2.4)
+    run(estimator, start=13.18, duration=.06)
+    body = run(estimator, start=13.24, duration=.12, pitch_rate=.106)
+    self.assertEqual(body.reason, "body_motion_transient")
+    self.assertEqual(body.epoch, initial.epoch)
+    trailing = estimator.update(sample(13.37, specific_force=2.4))
+    self.assertEqual(trailing.reason, "observation_outlier")
+    self.assertEqual(trailing.epoch, initial.epoch)
+    recovered = run(estimator, start=13.38, duration=3.)
+    self.assertTrue(recovered.valid)
+    self.assertEqual(recovered.epoch, initial.epoch)
+
+  def test_alternating_motion_and_clean_samples_cannot_extend_episode(self):
+    estimator = GradeEstimator()
+    initial = run(estimator)
+    estimator.update(sample(13., pitch_rate=.106))
+    for i in range(1, 27):
+      fields = {"pitch_rate": .106} if i % 2 == 0 else {}
+      result = estimator.update(sample(13. + i * .01, **fields))
+      self.assertFalse(result.valid)
+    self.assertEqual(result.reason, "body_motion")
+    self.assertEqual(result.epoch, initial.epoch + 1)
+    self.assertFalse(result.retain_on_loss)
+
+  def test_unqualified_body_motion_cannot_borrow_a_reference(self):
+    for duration in (0., 1.):
+      estimator = GradeEstimator()
+      initial = run(estimator, duration=duration)
+      rejected = estimator.update(sample(11., pitch_rate=.106))
+      self.assertEqual(rejected.reason, "body_motion")
+      self.assertFalse(rejected.retain_on_loss)
+      self.assertEqual(rejected.epoch, initial.epoch + (duration > 0))
+
+  def test_hard_faults_override_body_episode_and_recovery(self):
+    cases = [({"specific_force": math.nan}, "invalid_imu"), ({"imu_valid": False}, "invalid_imu"),
+             ({"a_ego": math.nan}, "invalid_car"), ({"v_ego": math.inf}, "invalid_car"),
+             ({"pose_valid": False}, "invalid_pose"), ({"mount_pitch": .151}, "calibration_changed"),
+             ({"pedals_pressed": True}, "driver_or_esp"), ({"esp_active": True}, "driver_or_esp"),
+             ({"accel_time": 14.}, "invalid_imu"), ({"gyro_time": 14.}, "invalid_imu"),
+             ({"car_time": 14.}, "invalid_car"), ({"pose_time": 14.}, "invalid_pose"),
+             ({"now": 12.98}, "time_reversed"), ({"now": math.nan}, "invalid_time")]
+    for recovering in (False, True):
+      for fields, reason in cases:
+        with self.subTest(recovering=recovering, reason=reason):
+          estimator = GradeEstimator()
+          initial = run(estimator)
+          estimator.update(sample(13., pitch_rate=.106))
+          if recovering:
+            run(estimator, start=13.01, duration=.2)
+          fault = estimator.update(replace(sample(13.22), **fields))
+          self.assertEqual(fault.reason, reason)
+          self.assertEqual(fault.epoch, initial.epoch + 1)
+          self.assertFalse(fault.retain_on_loss)
+
+  def test_body_recovery_preserves_sensor_ordering_anchors(self):
+    for sensor, reason in (("accel_time", "accel_reordered"), ("gyro_time", "gyro_reordered")):
+      for gap in (None, "low_speed", "stale_pose"):
+        with self.subTest(sensor=sensor, gap=gap):
+          estimator = GradeEstimator()
+          initial = run(estimator)
+          estimator.update(sample(13., pitch_rate=.106))
+          anchor = 13.
+          if gap:
+            estimator.update(sample(13.01))
+            anchor = 13.01
+            fields = {"v_ego": 24.} if gap == "low_speed" else {"pose_time": 12.5}
+            estimator.update(sample(13.02, **fields))
+          rejected = estimator.update(sample(13.03, **{sensor: anchor-.001}))
+          self.assertEqual(rejected.reason, reason)
+          self.assertEqual(rejected.epoch, initial.epoch + 1)
+
+  def test_body_recovery_repeated_sample_cannot_start_or_complete_qualification(self):
+    estimator = GradeEstimator()
+    run(estimator)
+    estimator.update(sample(13., pitch_rate=.106, specific_force=1.8))
+    for i in range(5):
+      result = estimator.update(sample(13.01+i*.01, accel_time=13., specific_force=1.8))
+      self.assertEqual(result.sample_count, 0)
+      self.assertFalse(result.valid)
+      self.assertEqual(result.accel, .4)
+    result = estimator.update(sample(13.06))
+    self.assertEqual(result.sample_count, 1)
+    for i in range(50):
+      result = estimator.update(sample(13.06+i*.001, accel_time=13.06))
+      self.assertEqual(result.sample_count, 1)
+      self.assertFalse(result.valid)
+
+  def test_body_episode_survives_soft_outage_until_requalification(self):
+    estimator = GradeEstimator()
+    initial = run(estimator)
+    estimator.update(sample(13., pitch_rate=.106))
+    lost = run(estimator, start=13.01, duration=3., v_ego=24.)
+    self.assertEqual(lost.epoch, initial.epoch)
+    fault = estimator.update(sample(16.02, pitch_rate=.106))
+    self.assertEqual(fault.reason, "body_motion")
+    self.assertEqual(fault.epoch, initial.epoch + 1)
+
+  def test_successful_body_recovery_allows_a_new_bounded_episode(self):
+    estimator = GradeEstimator()
+    initial = run(estimator)
+    for start in (13., 17., 21.):
+      rejected = estimator.update(sample(start, pitch_rate=.106))
+      self.assertEqual(rejected.reason, "body_motion_transient")
+      self.assertEqual(rejected.epoch, initial.epoch)
+      recovered = run(estimator, start=start+.01, duration=3.)
+      self.assertTrue(recovered.valid)
+      self.assertEqual(recovered.epoch, initial.epoch)
 
   def test_isolated_vibration_outlier_is_skipped_without_relearning_reference(self):
     estimator = GradeEstimator()
