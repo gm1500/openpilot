@@ -13,6 +13,7 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, _gradient_ramp, _pack, draw_polygon
 
 
+HEADER_FADE_TOP = rl.Color(0, 0, 0, 114)
 HOOD_FADE_BOTTOM = rl.Color(0, 0, 0, 232)  # opacity at bottom center of comma four's fade
 
 
@@ -44,9 +45,9 @@ def _raster():
   return function
 
 
-@functools.lru_cache(maxsize=1)
-def _hood_raster():
-  function = _load_function('hood_fade')
+@functools.lru_cache(maxsize=2)
+def _fade_raster(name):
+  function = _load_function(name)
   if function is not None:
     function.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
                          ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int]
@@ -69,10 +70,18 @@ def _framebuffer():
 
 def draw_hood_fade(rect: rl.Rectangle):
   """Darken the bottom quarter of the camera viewport after the model overlays."""
-  x, width = int(rect.x), int(rect.width)
   height = round(rect.height / 4)
-  y = int(rect.y + rect.height) - height
-  raster = _hood_raster() if rl.cpu.software else None
+  _draw_black_fade(rect, int(rect.y + rect.height) - height, height, rl.BLANK, HOOD_FADE_BOTTOM, 'hood_fade')
+
+
+def draw_header_fade(rect: rl.Rectangle, height: int):
+  """Draw the stock header behind the speed and HUD controls."""
+  _draw_black_fade(rect, int(rect.y), height, HEADER_FADE_TOP, rl.BLANK, 'header_fade')
+
+
+def _draw_black_fade(rect, y, height, start, end, name):
+  x, width = int(rect.x), int(rect.width)
+  raster = _fade_raster(name) if rl.cpu.software else None
   if raster is not None:
     screen = _framebuffer()
     if screen is not None:
@@ -86,9 +95,9 @@ def draw_hood_fade(rect: rl.Rectangle):
       if not viewport.size:
         return
       if raster(viewport.ctypes.data, viewport.shape[1], viewport.shape[0], viewport.strides[0],
-                x * scale - left, y * scale - top, width * scale, height * scale, HOOD_FADE_BOTTOM.a) == 0:
+                x * scale - left, y * scale - top, width * scale, height * scale, max(start.a, end.a)) == 0:
         return
-  rl.draw_rectangle_gradient_v(x, y, width, height, rl.BLANK, HOOD_FADE_BOTTOM)
+  rl.draw_rectangle_gradient_v(x, y, width, height, start, end)
 
 
 def draw_overlay(rect: rl.Rectangle, points: np.ndarray, color=None, *, gradient: Gradient | None = None,

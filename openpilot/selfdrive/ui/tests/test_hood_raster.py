@@ -1,4 +1,4 @@
-"""Compare the optimized hood fade with Raylib's software rectangle on the same RGBA pixels."""
+"""Compare the optimized camera fades with Raylib's software rectangle on the same RGBA pixels."""
 import math
 import sys
 from pathlib import Path
@@ -17,7 +17,7 @@ def hood_raster():
   suffix = '.dylib' if sys.platform == 'darwin' else '.so'
   if not Path(overlay.__file__).with_name(f'liboverlay_raster{suffix}').exists():
     pytest.skip('Build the UI native overlay library before running raster tests')
-  function = overlay._hood_raster()
+  function = overlay._fade_raster('hood_fade')
   assert function is not None, 'Rebuild the UI native overlay library with hood_fade'
   return function
 
@@ -29,18 +29,20 @@ def hood_raster():
   (1., (-13, -5, 285, 128)),     # partially outside the top-left of the framebuffer
   (.5, (1951, 921, 281, 200)),   # partially outside the bottom-right
 ])
-def test_native_hood_fade_matches_raylib_and_respects_camera_clip(monkeypatch, hood_raster, scale, viewport):
+@pytest.mark.parametrize('header', [False, True])
+def test_native_fade_matches_raylib_and_respects_camera_clip(monkeypatch, hood_raster, scale, viewport, header):
   width, height = round(2160 * scale), round(1080 * scale)
   # Translucent RGBA also checks source-over in the fourth channel.
   original = np.random.default_rng(42).integers(0, 256, (height, width, 4), dtype=np.uint8)
   expected = original.copy()
   left, top, view_width, view_height = viewport
-  fade_height = round(view_height / 4)
-  x, y = left * scale, (top + view_height - fade_height) * scale
-  bottom = rl.Color(0, 0, 0, 232)
+  fade_height = 300 if header else round(view_height / 4)
+  fade_y = top if header else top + view_height - fade_height
+  x, y = left * scale, fade_y * scale
+  start, end = (rl.Color(0, 0, 0, 114), rl.BLANK) if header else (rl.BLANK, rl.Color(0, 0, 0, 232))
   rl.cpu.target(expected, width, height, expected.strides[0])
   try:
-    rl.cpu.rect(x, y, (left + view_width) * scale, (top + view_height) * scale, rl.BLANK, rl.BLANK, bottom, bottom)
+    rl.cpu.rect(x, y, (left + view_width) * scale, (fade_y + fade_height) * scale, start, start, end, end)
   finally:
     if rl.is_window_ready():
       rl.cpu.target_raylib()
@@ -56,23 +58,31 @@ def test_native_hood_fade_matches_raylib_and_respects_camera_clip(monkeypatch, h
   monkeypatch.setattr(rl.cpu, 'target_raylib', lambda: None)
   monkeypatch.setattr(rl.cpu, 'screen', lambda: framebuffer)
   monkeypatch.setattr(rl, 'draw_rectangle_gradient_v', Mock(side_effect=AssertionError('unexpected fallback')))
-  overlay.draw_hood_fade(rl.Rectangle(*viewport))
+  if header:
+    overlay.draw_header_fade(rl.Rectangle(*viewport), fade_height)
+  else:
+    overlay.draw_hood_fade(rl.Rectangle(*viewport))
   np.testing.assert_array_equal(framebuffer[::-1], clipped)
 
 
 @pytest.mark.parametrize('software', [True, False])
-def test_unavailable_hood_blend_uses_original_gradient(monkeypatch, software):
+@pytest.mark.parametrize('header', [False, True])
+def test_unavailable_blend_uses_original_gradient(monkeypatch, software, header):
   monkeypatch.setattr(rl.cpu, 'software', software)
   loader = Mock(return_value=None)
-  monkeypatch.setattr(overlay, '_hood_raster', loader)
+  monkeypatch.setattr(overlay, '_fade_raster', loader)
   gradient = Mock()
   monkeypatch.setattr(rl, 'draw_rectangle_gradient_v', gradient)
-  overlay.draw_hood_fade(rl.Rectangle(330, 30, 1800, 1020))
+  rect = rl.Rectangle(330, 30, 1800, 1020)
+  if header:
+    overlay.draw_header_fade(rect, 300)
+  else:
+    overlay.draw_hood_fade(rect)
   assert loader.call_count == int(software)
   gradient.assert_called_once()
   x, y, w, h, top, bottom = gradient.call_args.args
-  assert (x, y, w, h) == (330, 795, 1800, 255)
-  assert (top.a, bottom.r, bottom.g, bottom.b, bottom.a) == (0, 0, 0, 0, 232)
+  assert (x, y, w, h) == ((330, 30, 1800, 300) if header else (330, 795, 1800, 255))
+  assert (top.a, bottom.a) == ((114, 0) if header else (0, 232))
 
 
 def test_invalid_native_stride_or_geometry_leaves_buffer_untouched(hood_raster):
