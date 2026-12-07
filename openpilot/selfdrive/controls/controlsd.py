@@ -23,6 +23,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.grade_control import GradeControl
+from openpilot.selfdrive.controls.lib.grade_longcontrol import GradeLongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -46,12 +47,12 @@ class Controls:
     self.grade_enabled = self.grade_supported and self.params.get_bool("SierraGradeCompensation")
     self.grade_control = GradeControl()
     self.grade_estimate = None
-    gps_services = ['gpsLocation', 'gpsLocationExternal'] if self.grade_supported else []
+    grade_services = ['accelerometer'] if self.grade_supported else []
 
     self.sm = messaging.SubMaster(['lateralDelay', 'vehicleParameters', 'lateralTorqueParameters', 'modelV2', 'selfdriveState',
                                    'extrinsicsCalibration', 'deviceMotion', 'longitudinalPlan', 'lateralManeuverPlan', 'carState', 'carOutput',
-                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + gps_services, poll='selfdriveState',
-                                   ignore_alive=gps_services, ignore_valid=gps_services)
+                                   'driverMonitoringState', 'onroadEvents', 'driverAssistance'] + grade_services, poll='selfdriveState',
+                                   ignore_alive=grade_services, ignore_valid=grade_services)
     self.pm = messaging.PubMaster(['carControl', 'controlsState'])
 
     self.steer_limited_by_safety = False
@@ -61,7 +62,7 @@ class Controls:
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
 
-    self.LoC = LongControl(self.CP)
+    self.LoC = GradeLongControl(self.CP) if self.grade_supported else LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -140,18 +141,18 @@ class Controls:
     grade_allowed = (self.grade_enabled and CS.canValid and not CS.vehicleSensorsInvalid and not CS.espActive and
                      not CS.gasPressed and not CS.brakePressed and CS.gearShifter == car.CarState.GearShifter.drive)
     pid_accel_limits = self.CI.get_pid_accel_limits(self.CP, CS.vEgo, CS.vCruise * CV.KPH_TO_MS)
-    actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
-                                          grade_enabled=grade_allowed,
-                                          grade_valid=self.grade_estimate is not None and self.grade_estimate.valid,
-                                          grade_accel=self.grade_estimate.accel if self.grade_estimate is not None else 0.0,
-                                          grade_retain_on_loss=self.grade_estimate is not None and self.grade_estimate.ready and
-                                          self.grade_estimate.reason in ('stale_gps', 'low_speed')))
-    if self.grade_enabled:
-      # The Sierra grade gate must see the state that produced this command,
-      # including the first frame after entering or leaving stopping.
-      actuators.longControlState = self.LoC.long_control_state
-    CC.gradeCompensation.accel = float(self.LoC.grade_accel)
-    CC.gradeCompensation.valid = grade_allowed and CC.longActive and self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.pid
+    if self.grade_supported:
+      actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
+                                            grade_enabled=grade_allowed, grade_valid=self.grade_estimate.valid,
+                                            grade_accel=self.grade_estimate.accel, grade_epoch=self.grade_estimate.epoch,
+                                            grade_retain_on_loss=self.grade_estimate.retain_on_loss))
+      if self.grade_enabled:
+        # Authorize the state which produced this command, including transitions.
+        actuators.longControlState = self.LoC.long_control_state
+      CC.gradeCompensation.accel = float(self.LoC.grade_accel)
+      CC.gradeCompensation.valid = grade_allowed and CC.longActive and self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.pid
+    else:
+      actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
 
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
@@ -242,8 +243,8 @@ class Controls:
       cs.gradeCompensation.estimateAccel = float(estimate.accel)
       cs.gradeCompensation.estimateValid = estimate.valid
       cs.gradeCompensation.ready = estimate.ready
-      cs.gradeCompensation.pitchBias = float(estimate.pitch_bias)
-      cs.gradeCompensation.gpsAccel = float(estimate.gps_accel)
+      cs.gradeCompensation.referenceAccel = float(self.LoC.grade_compensation.reference or 0.0)
+      cs.gradeCompensation.observationAccel = float(estimate.raw_accel)
       cs.gradeCompensation.reason = estimate.reason
       cs.gradeCompensation.sampleCount = estimate.sample_count
       cs.gradeCompensation.enabled = self.grade_enabled

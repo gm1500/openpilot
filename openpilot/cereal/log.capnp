@@ -890,11 +890,11 @@ struct ControlsState @0x97ff69c53601abf1 {
   gradeCompensation @67 :GradeCompensation;
 
   struct GradeCompensation {
-    estimateAccel @0 :Float32; # signed gravity feedforward, m/s^2; shadow when disabled
+    estimateAccel @0 :Float32; # filtered force-minus-wheel observation, m/s^2, includes unknown reference offset
     estimateValid @1 :Bool;
     ready @2 :Bool;
-    pitchBias @3 :Float32; # calibrated pitch minus GPS road angle, radians
-    gpsAccel @4 :Float32;
+    referenceAccel @3 :Float32; # observation at acquisition; not assumed to be level ground
+    observationAccel @4 :Float32; # raw calibrated specific force minus wheel acceleration
     reason @5 :Text;
     sampleCount @6 :UInt32;
     enabled @7 :Bool;
