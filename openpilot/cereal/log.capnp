@@ -887,6 +887,21 @@ struct SelfdriveState {
 }
 
 struct ControlsState @0x97ff69c53601abf1 {
+  gradeCompensation @67 :GradeCompensation;
+
+  struct GradeCompensation {
+    estimateAccel @0 :Float32; # filtered force-minus-wheel observation, m/s^2, includes unknown reference offset
+    estimateValid @1 :Bool;
+    ready @2 :Bool;
+    referenceAccel @3 :Float32; # observation at acquisition; not assumed to be level ground
+    observationAccel @4 :Float32; # raw calibrated specific force minus wheel acceleration
+    reason @5 :Text;
+    sampleCount @6 :UInt32;
+    enabled @7 :Bool;
+    appliedAccel @8 :Float32;
+    integralTransfer @9 :Float32;
+  }
+
   longitudinalPlanMonoTime @28 :UInt64;
   lateralPlanMonoTime @50 :UInt64;
 
