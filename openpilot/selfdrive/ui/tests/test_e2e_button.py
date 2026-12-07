@@ -328,19 +328,17 @@ def test_acknowledged_pause_remains_orange_below_steering_speed(widget):
 
 @pytest.mark.parametrize('scale', [1., 82 / 192])
 @pytest.mark.parametrize('pressed,alpha', [(False, 255), (True, 180)])
-def test_unavailable_hands_have_grey_body_bright_outline_and_fading_forearms(scale, pressed, alpha):
+def test_unavailable_hands_have_solid_grey_grips_and_bright_outline(scale, pressed, alpha):
   state = button.E2EButtonState(lateral_requested=True)
   _, body, _ = button.button_colors(state, pressed)
-  with patch.object(button.rl, 'draw_line_ex') as lines, patch.object(button.rl, 'draw_triangle_strip') as fills:
+  with patch.object(button.rl, 'draw_spline_linear') as lines, patch.object(button, 'draw_polygon') as grips:
     button.draw_steering_hands(rl.Vector2(96, 96), scale, body, outline=state.hands_outline)
-  assert len(fills.call_args_list) > 40
-  assert len(lines.call_args_list) > 40
-  assert all((call.args[-1].r, call.args[-1].g, call.args[-1].b) == (90, 100, 110) for call in fills.call_args_list)
-  assert all((call.args[-1].r, call.args[-1].g, call.args[-1].b) == (220, 228, 235) for call in lines.call_args_list)
-  assert fills.call_args_list[0].args[-1].a == lines.call_args_list[0].args[-1].a == alpha
+  assert len(grips.call_args_list) == len(lines.call_args_list) == 2
+  assert all((call.args[-1].r, call.args[-1].g, call.args[-1].b, call.args[-1].a) == (90, 100, 110, alpha)
+             for call in grips.call_args_list)
+  assert all((call.args[-1].r, call.args[-1].g, call.args[-1].b, call.args[-1].a) == (220, 228, 235, alpha)
+             for call in lines.call_args_list)
   assert all(call.args[2] == 2.5 * scale for call in lines.call_args_list)
-  assert 0 < fills.call_args_list[-1].args[-1].a < 10
-  assert 0 < lines.call_args_list[-1].args[-1].a < 10
 
 
 @pytest.mark.parametrize('speed,available', [(0., False), (9.99, False), (10., True), (10.01, True)])
