@@ -4,6 +4,7 @@ import unittest
 
 from opendbc.car.structs import car
 from openpilot.selfdrive.controls.lib.grade_compensation import GradeCompensation
+from openpilot.selfdrive.controls.lib.grade_estimator import GradeEstimator, GradeInputs
 from openpilot.selfdrive.controls.lib.grade_longcontrol import GradeLongControl
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl, LongCtrlState
 
@@ -31,6 +32,24 @@ class TestGradeCompensation(unittest.TestCase):
   def hill(self, control, cs, observation=0.6, epoch=0):
     for _ in range(600):
       self.tick(control, cs, observation=observation, epoch=epoch)
+
+  def sensor_ticks(self, estimator, control, cs, start, duration, observation, *, speed=33.0, **overrides):
+    previous = control.last_output_accel + control.grade_accel
+    result = estimator.estimate
+    for i in range(round(duration / 0.01)):
+      t = round(start + i * 0.01, 9)
+      cs.vEgo = speed
+      fields = {"now": t, "v_ego": speed, "a_ego": cs.aEgo, "specific_force": observation, "pitch_rate": 0.0,
+                "mount_pitch": 0.14, "accel_time": t, "gyro_time": t, "car_time": t, "pose_time": t,
+                "pose_valid": True, "imu_valid": True}
+      fields.update(overrides)
+      result = estimator.update(GradeInputs(**fields))
+      out = self.tick(control, cs, valid=result.valid, observation=result.accel, epoch=result.epoch,
+                      retain=result.retain_on_loss)
+      total = out + control.grade_accel
+      self.assertLessEqual(abs(total - previous), 0.001000001)
+      previous = total
+    return round(start + duration, 9), result
 
   def test_disabled_matches_baseline(self):
     shadow, cs = self.control(0.001875)
@@ -146,25 +165,39 @@ class TestGradeCompensation(unittest.TestCase):
     self.assertAlmostEqual(control.pid.i, 0.1)
     self.assertAlmostEqual(control.grade_accel, -0.1)
 
-  def test_long_trusted_outage_adopts_credit_as_new_baseline(self):
-    for partial in (False, True):
-      control, cs = self.control()
-      self.acquire(control, cs)
-      self.hill(control, cs)
-      control.pid.i = 0.1
-      for _ in range(100 if partial else 600):
-        self.tick(control, cs, valid=False, retain=True)
-      out = self.tick(control, cs, valid=False, epoch=1, retain=True)
-      self.assertAlmostEqual(out, 0.3)
-      self.assertEqual(control.grade_accel, 0.0)
-      self.assertEqual(control.grade_compensation.integral_credit, 0.0)
-      self.acquire(control, cs, observation=0.8, epoch=1)
-      self.assertAlmostEqual(control.pid.i, 0.3)
-      self.assertEqual(control.grade_accel, 0.0)
-      self.assertEqual(control.grade_compensation.reference, 0.8)
-      self.hill(control, cs, observation=0.9, epoch=1)
-      self.assertAlmostEqual(control.grade_accel, 0.1)
-      self.assertAlmostEqual(control.pid.i, 0.3)
+  def test_sensor_recovery_preserves_reference_and_repays_credit_across_repeated_gaps(self):
+    estimator = GradeEstimator()
+    control, cs = self.control()
+    self.tick(control, cs, valid=False)
+    control.pid.i = 0.12
+    self.tick(control, cs, valid=False, retain=True)
+    t, initial = self.sensor_ticks(estimator, control, cs, 10.0, 3.0, 0.4)
+    self.assertTrue(initial.valid)
+    self.assertEqual(control.grade_compensation.reference, 0.4)
+    t, _ = self.sensor_ticks(estimator, control, cs, t, 10.0, 0.6)
+    self.assertAlmostEqual(control.grade_accel, 0.2, places=5)
+    for gap, observation in (("low_speed", 0.2), ("stale_accel", 0.6), ("low_speed", 0.4)):
+      with self.subTest(gap=gap, observation=observation):
+        old_total = control.last_output_accel + control.grade_accel
+        options = {"speed": 24.9} if gap == "low_speed" else {"accel_time": t - 0.01}
+        t, lost = self.sensor_ticks(estimator, control, cs, t, 3.0, observation, **options)
+        self.assertFalse(lost.ready)
+        self.assertEqual(lost.epoch, initial.epoch)
+        self.assertEqual(control.grade_compensation.reference, 0.4)
+        self.assertAlmostEqual(control.last_output_accel + control.grade_accel, old_total, places=8)
+        # Requalification must retain the handoff; it cannot erase the credit
+        # just because sample_count/readiness restarted during the outage.
+        t, qualifying = self.sensor_ticks(estimator, control, cs, t, 1.0, observation)
+        self.assertFalse(qualifying.valid)
+        self.assertTrue(qualifying.retain_on_loss)
+        self.assertAlmostEqual(control.last_output_accel + control.grade_accel, old_total, places=8)
+        t, recovered = self.sensor_ticks(estimator, control, cs, t, 12.0, observation)
+        self.assertTrue(recovered.valid)
+        self.assertEqual(recovered.epoch, initial.epoch)
+        self.assertEqual(control.grade_compensation.reference, 0.4)
+        self.assertAlmostEqual(control.grade_accel, observation - 0.4, places=6)
+        self.assertAlmostEqual(control.pid.i, 0.12, places=8)
+        self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.0, places=8)
 
   def test_hard_reset_withdraws_untrusted_force_before_referencing(self):
     control, cs = self.control()
@@ -198,16 +231,34 @@ class TestGradeCompensation(unittest.TestCase):
       out = self.tick(control, cs, observation=0.2)
       self.assertAlmostEqual(out + control.grade_accel, -0.08)
 
-  def test_long_low_speed_references_without_repaying_adopted_force(self):
+  def test_hard_fault_during_low_speed_reset_drains_feature_credit_before_new_reference(self):
+    estimator = GradeEstimator()
     control, cs = self.control()
-    self.acquire(control, cs)
-    self.hill(control, cs)
-    cs.vEgo = 24.99
+    self.tick(control, cs, valid=False)
+    control.pid.i = 0.12
     self.tick(control, cs, valid=False, retain=True)
-    self.tick(control, cs, valid=False, retain=True, epoch=1)
-    cs.vEgo = 33.0
-    self.acquire(control, cs, observation=0.8, epoch=1)
-    self.assertAlmostEqual(control.pid.i, 0.2)
+    t, initial = self.sensor_ticks(estimator, control, cs, 10.0, 3.0, 0.4)
+    t, _ = self.sensor_ticks(estimator, control, cs, t, 10.0, 0.7)
+    t, lost = self.sensor_ticks(estimator, control, cs, t, 3.0, 0.7, speed=24.9)
+    self.assertFalse(lost.ready)
+    self.assertEqual(lost.epoch, initial.epoch)
+    self.assertAlmostEqual(control.pid.i, 0.42, places=5)
+    self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.3, places=5)
+    t, rejected = self.sensor_ticks(estimator, control, cs, t, 0.01, 0.7, speed=24.9, imu_valid=False)
+    self.assertEqual(rejected.epoch, initial.epoch + 1)
+    self.assertIsNone(control.grade_compensation.reference)
+    # Subsequent low_speed frames advertise trusted retention again. A pending
+    # hard rejection must still drain the owned credit below the actuator gate.
+    t, _ = self.sensor_ticks(estimator, control, cs, t, 4.0, 0.7, speed=24.9)
+    self.assertEqual(control.grade_accel, 0.0)
+    self.assertAlmostEqual(control.pid.i, 0.12, places=8)
+    self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.0, places=8)
+    self.assertIsNone(control.grade_compensation.reference)
+    _, recovered = self.sensor_ticks(estimator, control, cs, t, 8.0, 0.8)
+    self.assertTrue(recovered.valid)
+    self.assertEqual(recovered.epoch, rejected.epoch)
+    self.assertEqual(control.grade_compensation.reference, 0.8)
+    self.assertAlmostEqual(control.pid.i, 0.12, places=8)
     self.assertEqual(control.grade_accel, 0.0)
 
   def test_clipped_credit_tracks_only_actual_transfer(self):
@@ -223,16 +274,25 @@ class TestGradeCompensation(unittest.TestCase):
     self.assertAlmostEqual(control.pid.i, 1.99)
     self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.0)
 
-  def test_trusted_rebase_clipping_does_not_create_phantom_credit(self):
+  def test_hard_epoch_change_with_clipped_transfer_drains_only_actual_credit(self):
     control, cs = self.control()
     self.acquire(control, cs)
     self.hill(control, cs, observation=0.9)
     control.pid.i = 1.99
-    self.tick(control, cs, valid=False, epoch=1, retain=True)
+    cs.vEgo = 24.9
+    self.tick(control, cs, valid=False, retain=True)
     self.assertAlmostEqual(control.pid.i, 2.0)
-    self.assertEqual(control.grade_compensation.integral_credit, 0.0)
+    self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.01)
+    # Epoch invalidation wins over a soft reason from a later frame. It must not
+    # adopt clipped force or subtract the 0.49 which never reached the integral.
+    for _ in range(30):
+      self.tick(control, cs, valid=False, epoch=1, retain=True)
+    self.assertAlmostEqual(control.pid.i, 1.99)
+    self.assertEqual(control.grade_accel, 0.0)
+    self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.0)
+    cs.vEgo = 33.0
     self.acquire(control, cs, observation=0.9, epoch=1)
-    self.assertAlmostEqual(control.pid.i, 2.0)
+    self.assertAlmostEqual(control.pid.i, 1.99)
     self.assertEqual(control.grade_accel, 0.0)
 
   def test_feedback_reduces_credit_before_recovery(self):
@@ -296,7 +356,7 @@ class TestGradeCompensation(unittest.TestCase):
       total = out + control.grade_accel
       self.assertTrue(math.isfinite(total))
       self.assertLessEqual(abs(control.grade_accel), GradeCompensation.MAX_ACCEL + 1e-9)
-      # Known force adopted into I at a trusted epoch change is continuous too.
+      # Epoch rejection also withdraws only the feature-owned force at the bound.
       self.assertLessEqual(abs(total - previous), 0.001000001)
       previous = total
 

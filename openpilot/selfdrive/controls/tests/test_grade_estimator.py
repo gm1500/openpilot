@@ -21,9 +21,9 @@ def run(estimator, start=10.0, duration=3.0, dt=0.01, **kwargs):
 
 class TestGradeEstimator(unittest.TestCase):
   def test_loss_retention_policy_survives_readiness_reset(self):
-    for reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed", "observation_outlier"):
+    for reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed", "observation_outlier", "qualifying"):
       self.assertTrue(GradeEstimate(ready=False, reason=reason).retain_on_loss)
-    for reason in ("invalid_imu", "invalid_pose", "observation_range", "driver_or_esp", "calibration_changed", "qualifying"):
+    for reason in ("invalid_imu", "invalid_pose", "observation_range", "driver_or_esp", "calibration_changed"):
       self.assertFalse(GradeEstimate(ready=True, reason=reason).retain_on_loss)
 
   def test_unknown_constant_offset_is_preserved_not_zeroed(self):
@@ -177,29 +177,33 @@ class TestGradeEstimator(unittest.TestCase):
         self.assertTrue(recovered.valid)
         self.assertEqual(recovered.epoch, initial.epoch)
 
-  def test_long_outage_requires_fresh_qualification_and_epoch(self):
+  def test_long_outage_requalifies_without_changing_reference_epoch(self):
     estimator = GradeEstimator()
     initial = run(estimator)
     for i in range(240):
       result = estimator.update(sample(13.0 + i * 0.01, accel_time=12.99))
     self.assertFalse(result.valid)
     self.assertFalse(result.ready)
-    self.assertEqual(result.epoch, initial.epoch + 1)
+    self.assertEqual(result.epoch, initial.epoch)
     early = run(estimator, start=15.4, duration=1.0, specific_force=0.8)
     self.assertFalse(early.valid)
+    self.assertTrue(early.retain_on_loss)
+    self.assertEqual(early.epoch, initial.epoch)
     result = run(estimator, start=16.4, duration=2.0, specific_force=0.8)
     self.assertTrue(result.valid)
     self.assertAlmostEqual(result.accel, 0.8)
+    self.assertEqual(result.epoch, initial.epoch)
 
-  def test_missing_control_updates_cannot_preserve_old_reference(self):
+  def test_missing_control_updates_requalify_without_changing_reference_epoch(self):
     estimator = GradeEstimator()
     initial = run(estimator)
     result = estimator.update(sample(16.0, specific_force=0.8))
     self.assertFalse(result.valid)
-    self.assertEqual(result.epoch, initial.epoch + 1)
+    self.assertEqual(result.epoch, initial.epoch)
+    self.assertTrue(result.retain_on_loss)
     self.assertAlmostEqual(result.accel, 0.8)
 
-  def test_low_speed_is_unavailable_and_resets_after_timeout(self):
+  def test_low_speed_restarts_qualification_without_changing_reference_epoch(self):
     estimator = GradeEstimator()
     initial = run(estimator)
     short = run(estimator, start=13.0, duration=0.5, v_ego=24.0)
@@ -208,7 +212,37 @@ class TestGradeEstimator(unittest.TestCase):
     self.assertEqual(short.epoch, initial.epoch)
     long = run(estimator, start=13.5, duration=2.0, v_ego=24.0)
     self.assertFalse(long.ready)
-    self.assertEqual(long.epoch, initial.epoch + 1)
+    self.assertEqual(long.epoch, initial.epoch)
+
+  def test_hard_fault_after_soft_reset_invalidates_reference_once(self):
+    for gap in ({"v_ego": 24.0}, {"accel_time": 12.99}):
+      with self.subTest(gap=gap):
+        estimator = GradeEstimator()
+        initial = run(estimator)
+        lost = run(estimator, start=13.0, duration=3.0, **gap)
+        self.assertFalse(lost.ready)
+        self.assertEqual(lost.epoch, initial.epoch)
+        self.assertEqual(lost.sample_count, 0)
+        rejected = estimator.update(sample(16.0, imu_valid=False))
+        self.assertEqual(rejected.epoch, initial.epoch + 1)
+        self.assertFalse(rejected.retain_on_loss)
+        repeated = estimator.update(sample(16.01, imu_valid=False))
+        self.assertEqual(repeated.epoch, rejected.epoch)
+        recovering = run(estimator, start=16.02, duration=1.0)
+        self.assertFalse(recovering.valid)
+        self.assertEqual(recovering.epoch, rejected.epoch)
+
+  def test_mount_anchor_survives_soft_reset(self):
+    estimator = GradeEstimator()
+    initial = run(estimator)
+    lost = run(estimator, start=13.0, duration=3.0, v_ego=24.0, mount_pitch=0.146)
+    self.assertFalse(lost.ready)
+    self.assertEqual(lost.epoch, initial.epoch)
+    # Only 0.005 rad from the last sample, but 0.011 from the original mount.
+    changed = estimator.update(sample(16.0, mount_pitch=0.151))
+    self.assertEqual(changed.reason, "calibration_changed")
+    self.assertEqual(changed.epoch, initial.epoch + 1)
+    self.assertFalse(changed.valid)
 
   def test_mount_change_uses_original_epoch_not_previous_sample(self):
     estimator = GradeEstimator()

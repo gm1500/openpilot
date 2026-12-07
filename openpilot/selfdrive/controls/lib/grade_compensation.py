@@ -34,25 +34,21 @@ class GradeCompensation:
     self.applied = 0.0
     self.integral_credit = 0.0
     self._requested_transfer = 0.0
-    self._track_transfer = True
     self._resetting = False
 
   @staticmethod
   def _limit(value: float, step: float) -> float:
     return max(-step, min(value, step))
 
-  def _command(self, accel: float, transfer: float, *, track_transfer: bool = True) -> GradeCommand:
+  def _command(self, accel: float, transfer: float) -> GradeCommand:
     self.applied = accel
-    if track_transfer:
-      self.integral_credit -= transfer
+    self.integral_credit -= transfer
     self._requested_transfer = transfer
-    self._track_transfer = track_transfer
     return GradeCommand(accel, transfer)
 
   def feedback_integral(self, actual_transfer: float, integrator_delta: float = 0.0):
     """Reconcile clipping and feedback which already removed transferred force."""
-    if self._track_transfer:
-      self.integral_credit += self._requested_transfer - actual_transfer
+    self.integral_credit += self._requested_transfer - actual_transfer
     self._requested_transfer = 0.0
     if self.integral_credit * integrator_delta < 0:
       self.integral_credit += self._limit(integrator_delta, abs(self.integral_credit))
@@ -69,16 +65,13 @@ class GradeCompensation:
       self.reset()
     budget = self.SLEW_RATE * self.dt
     if self.epoch is not None and epoch != self.epoch:
+      # Epoch changes invalidate the observation reference. Withdraw the
+      # feature-owned force before recapturing; never adopt it as baseline I.
       self._reject_reference()
-      self.epoch = epoch
-      if retain_on_loss:
-        # A long trusted outage establishes a new observation baseline. Preserve
-        # known prior force in I; it must NOT be repaid against the new zero delta.
-        # Transfer clipping is a real actuator limit, not a recoverable credit.
-        self.integral_credit = 0.0
-        self._resetting = False
-        return self._command(0.0, -self.applied, track_transfer=False)
     self.epoch = epoch
+    # A later trusted gap must not preserve credit rejected by an earlier fault,
+    # including while the hard speed gate prevents feedforward from running.
+    retain_on_loss = retain_on_loss and not self._resetting
 
     allowed = enabled and math.isfinite(speed) and speed >= self.MIN_SPEED
     if not allowed:

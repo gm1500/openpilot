@@ -39,9 +39,9 @@ class GradeEstimate:
 
   @property
   def retain_on_loss(self) -> bool:
-    # Long trusted outages retain this policy after readiness resets, so the
-    # caller can adopt existing force as the next reference's integral baseline.
-    return self.reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed", "observation_outlier")
+    # Restarting qualification does not change the observation's coordinates.
+    # The caller keeps the reference and tracks transferred force until recovery.
+    return self.reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed", "observation_outlier", "qualifying")
 
 
 class GradeEstimator:
@@ -74,16 +74,18 @@ class GradeEstimator:
     self._mount_pitch: float | None = None
     self.estimate = GradeEstimate()
 
-  def _reset(self):
-    # Only change epoch once per loss of an established observation history.
-    if self._sample_count or self._ready:
-      self._epoch += 1
+  def _reset(self, *, preserve_reference: bool = False):
+    if not preserve_reference:
+      # The mount anchor survives soft resets, so a hard fault still invalidates
+      # the caller's reference even after filter history/readiness were cleared.
+      if self._sample_count or self._ready or self._mount_pitch is not None:
+        self._epoch += 1
+      self._mount_pitch = None
     self._ready = False
     self._sample_count = 0
     self._first_sample_time = None
     self._last_accel_time = None
     self._last_gyro_time = None
-    self._mount_pitch = None
 
   def _result(self, valid: bool, reason: str) -> GradeEstimate:
     self.estimate = GradeEstimate(self._accel, valid, self._ready, self._raw_accel,
@@ -99,7 +101,7 @@ class GradeEstimator:
     if self._invalid_since is None:
       self._invalid_since = now
     if not self._ready or now - self._invalid_since >= self.RESET_AFTER:
-      self._reset()
+      self._reset(preserve_reference=True)
     return self._result(False, reason)
 
   def update(self, s: GradeInputs) -> GradeEstimate:
@@ -156,12 +158,12 @@ class GradeEstimator:
 
     if self._last_accel_time is not None:
       gap = s.accel_time - self._last_accel_time
-      # A long unseen interval loses continuity even if the caller resumes with
-      # fresh messages. Warmup also requires a continuous stream, not sparse logs.
+      # Restart filter qualification after unseen intervals, but keep the
+      # reference coordinates. Sparse publications cannot satisfy warmup.
       if gap >= self.RESET_AFTER or (not self._ready and gap > self.QUALIFY_MAX_GAP):
-        self._reset()
+        self._reset(preserve_reference=True)
     if self._invalid_since is not None and s.now - self._invalid_since >= self.RESET_AFTER:
-      self._reset()
+      self._reset(preserve_reference=True)
     self._invalid_since = None
     if self._mount_pitch is None:
       self._mount_pitch = s.mount_pitch

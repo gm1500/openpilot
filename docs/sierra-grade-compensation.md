@@ -45,14 +45,18 @@ outlier is skipped for at most 100 ms without updating the filter or reference;
 sustained outliers are rejected. Applied ordinary force changes are limited to
 0.1 m/s^3. Availability blends over five seconds.
 
-Short trusted sensor gaps and low-speed transitions can transfer existing force
-to the integral. Recovery with the same reference repays only that tracked credit.
-After two seconds without usable observations, the estimator starts a new epoch;
-previously trusted force becomes part of the retained baseline integral and the
-next qualification captures a new reference. Hard faults withdraw rejected force
-before accepting a new reference. Pedal/ESP/CAN permission gates and the actuator
-speed/state gates can remove feedforward immediately. Off/stopping follows the
-stock reset behavior. Saturation can prevent an exact force-preserving handoff.
+Trusted sensor gaps and low-speed transitions can transfer existing force to the
+integral. After two seconds without usable observations, filter history and
+qualification restart, but the original reference and calibration anchor remain.
+Recovery uses that same reference and repays only the tracked credit; a speed
+threshold crossing cannot turn the feature's contribution into baseline integral.
+
+Hard faults invalidate the reference epoch and withdraw the feature-owned force
+before accepting a new reference, including faults during a long trusted outage.
+Rejected credit continues draining even below the speed gate. Pedal/ESP/CAN
+permission gates and the actuator speed/state gates can remove feedforward
+immediately. Off/stopping follows the stock reset behavior. Saturation can prevent
+an exact force-preserving handoff, so only the actual transfer is tracked.
 
 ## Upstream compatibility
 
@@ -81,12 +85,19 @@ repeated samples, isolated/sustained outliers, calibration changes, slip, consta
 offset cancellation, persistent hills, initial integral overlap, handoffs, clipping
 and disabled parity. End-to-end tests use production KI and the real Sierra map.
 
-The full-rate route 118 bookmarked minute qualifies after about two seconds. After
-initialization, 99.88% of observations are valid; seven short vibration outliers
-are skipped without resetting its reference. The reference starts partway up a
-hill, so negative contributions later in that replay mean a reduction relative
-to the initial hill, not necessarily a downhill absolute grade. Sparse whole-route
-inertial qlogs cannot validate the production freshness rules.
+Recorded-input replay covers 12 full-rate segments from eight routes, including
+two continuously replayed adjacent segments, and four injected fault cases.
+Disabled compensation exactly preserves 71,151 actuator outputs. The repaired
+speed-boundary/reference handoff reduces the affected sequence's residual
+integral contribution from +0.364726 to +0.000164 m/s^2. Short and long trusted
+IMU gaps retain the reference; hard faults withdraw tracked force before recapture.
+
+Independent offline scoring uses GPS only as a reference, never as a control
+input. Across 240 quality-qualified one-second bins, total-command RMSE is
+0.073 m/s^2 versus 0.135 without correction. Accuracy varies by route; small-grade
+cases can still perform worse than zero compensation. Model pitch/path preview
+does not demonstrate a robust force benefit at the 0.5-second actuator horizon.
+Sparse whole-route inertial qlogs cannot validate production freshness rules.
 
 Real suspension pitch and mismatched wheel/IMU dynamics remain limitations.
 Offline replay validates observations and commands, not a new vehicle speed peak.
