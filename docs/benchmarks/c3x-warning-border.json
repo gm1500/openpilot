@@ -1,0 +1,112 @@
+{
+  "baseline": "5ec9126c9829f716d7409d2d53afb2ec87195d65",
+  "machine": "x86_64",
+  "frames_per_case": 240,
+  "scope": "isolated CPU warning drawing; not on-device frame timing",
+  "results": [
+    {
+      "scale": 1.0,
+      "scenario": "none",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.004742,
+        "p95_ms": 0.014228049999999989
+      },
+      "after": {
+        "median_ms": 0.003991,
+        "p95_ms": 0.007904499999999993
+      }
+    },
+    {
+      "scale": 1.0,
+      "scenario": "brake",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.271044,
+        "p95_ms": 0.37452384999999966
+      },
+      "after": {
+        "median_ms": 0.083784,
+        "p95_ms": 0.14302415
+      }
+    },
+    {
+      "scale": 1.0,
+      "scenario": "one_bsm",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.341553,
+        "p95_ms": 0.4494007999999997
+      },
+      "after": {
+        "median_ms": 0.16160750000000002,
+        "p95_ms": 0.24501349999999997
+      }
+    },
+    {
+      "scale": 1.0,
+      "scenario": "both_bsm_and_brake",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.956383,
+        "p95_ms": 1.1567177999999998
+      },
+      "after": {
+        "median_ms": 0.4031985,
+        "p95_ms": 0.5088821499999999
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "none",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.002684,
+        "p95_ms": 0.004336499999999993
+      },
+      "after": {
+        "median_ms": 0.002433,
+        "p95_ms": 0.003890049999999998
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "brake",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.246027,
+        "p95_ms": 0.3240327499999999
+      },
+      "after": {
+        "median_ms": 0.062407000000000004,
+        "p95_ms": 0.11548279999999993
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "one_bsm",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.3061105,
+        "p95_ms": 0.4340776499999999
+      },
+      "after": {
+        "median_ms": 0.118159,
+        "p95_ms": 0.2100848499999999
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "both_bsm_and_brake",
+      "pixel_identical": true,
+      "before": {
+        "median_ms": 0.8695195,
+        "p95_ms": 1.1495611499999978
+      },
+      "after": {
+        "median_ms": 0.296717,
+        "p95_ms": 0.43280709999999994
+      }
+    }
+  ]
+}

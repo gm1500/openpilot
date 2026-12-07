@@ -37,7 +37,7 @@ class TestBorderIndicators(unittest.TestCase):
       self.sm.recv_time[name] = now
       self.sm.logMonoTime[name] = int(now * 1e9)
     with patch.object(rl, 'begin_scissor_mode'), patch.object(rl, 'end_scissor_mode'), \
-         patch.object(rl, 'draw_rectangle_rounded_lines_ex') as draw:
+         patch.object(rl, 'draw_rectangle_rounded_lines_ex') as draw, patch.object(rl, 'draw_rectangle_rec', draw):
       border.draw_border_indicators(rl.Rectangle(0, 0, 2160, 1080), rl.Rectangle(30, 30, 2100, 1020), .12, self.sm, 1, now)
     return [call.args[-1] for call in draw.call_args_list]
 

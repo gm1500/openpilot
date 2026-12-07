@@ -1,0 +1,81 @@
+{
+  "baseline": "5ec9126c9829f716d7409d2d53afb2ec87195d65",
+  "machine": "x86_64",
+  "frames_per_case": 240,
+  "scope": "synthetic native custom-overlay drawing; not route replay or device frame timing",
+  "pixel_identical_cases": 200,
+  "results": [
+    {
+      "scale": 1.0,
+      "scenario": "straight_path",
+      "before": {
+        "median_ms": 0.630878,
+        "p95_ms": 0.8025966499999997
+      },
+      "after": {
+        "median_ms": 0.270258,
+        "p95_ms": 0.36119649999999986
+      }
+    },
+    {
+      "scale": 1.0,
+      "scenario": "curved_path",
+      "before": {
+        "median_ms": 0.6583185,
+        "p95_ms": 0.8285722
+      },
+      "after": {
+        "median_ms": 0.2710945,
+        "p95_ms": 0.38734704999999997
+      }
+    },
+    {
+      "scale": 1.0,
+      "scenario": "slanted_end",
+      "before": {
+        "median_ms": 0.78129,
+        "p95_ms": 0.9857682
+      },
+      "after": {
+        "median_ms": 0.3320785,
+        "p95_ms": 0.5166480499999999
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "straight_path",
+      "before": {
+        "median_ms": 0.16326000000000002,
+        "p95_ms": 0.24586109999999986
+      },
+      "after": {
+        "median_ms": 0.07950199999999999,
+        "p95_ms": 0.14069214999999996
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "curved_path",
+      "before": {
+        "median_ms": 0.165924,
+        "p95_ms": 0.25911755000000003
+      },
+      "after": {
+        "median_ms": 0.07721900000000001,
+        "p95_ms": 0.12700629999999993
+      }
+    },
+    {
+      "scale": 0.5,
+      "scenario": "slanted_end",
+      "before": {
+        "median_ms": 0.18330950000000001,
+        "p95_ms": 0.30749444999999975
+      },
+      "after": {
+        "median_ms": 0.088756,
+        "p95_ms": 0.15599754999999998
+      }
+    }
+  ]
+}
