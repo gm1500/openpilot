@@ -13,7 +13,6 @@ from openpilot.selfdrive.ui.onroad.cameraview import CameraView
 from openpilot.selfdrive.ui.onroad.camera_zoom import CameraZoom, camera_inputs_valid
 from openpilot.selfdrive.ui.onroad.border_indicators import draw_border_indicators
 from openpilot.system.ui.lib.application import FontWeight, gui_app
-from openpilot.system.ui.lib.overlay import draw_hood_fade
 from openpilot.common.transformations.camera import DEVICE_CAMERAS, DeviceCameraConfig, view_frame_from_device_frame
 from openpilot.common.transformations.orientation import rot_from_euler
 
@@ -78,9 +77,8 @@ class AugmentedRoadView(CameraView):
     # Render the base camera view
     super()._render(self._content_rect)
 
-    # Fade the camera and road geometry together, leaving HUD text at full contrast.
+    # Road ribbons fade at the viewport boundaries without shading the camera.
     self.model_renderer.render(self._content_rect)
-    draw_hood_fade(self._content_rect)
     if self.model_renderer.stop_label is not None:
       self.model_renderer.stop_label.draw(self._content_rect, gui_app.font(FontWeight.BOLD))
     self._hud_renderer.render(self._content_rect)
