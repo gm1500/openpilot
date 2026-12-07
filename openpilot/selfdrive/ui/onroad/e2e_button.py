@@ -2,12 +2,14 @@ import time
 from dataclasses import dataclass
 from functools import lru_cache
 
+import numpy as np
 import raylib_nb as rl
 
 from openpilot.selfdrive.car.lateral_only import lateral_only_speed_available
 from openpilot.selfdrive.ui.onroad.gap_lane_gesture import GapLaneGesture
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
+from openpilot.system.ui.lib.polygon import draw_polygon
 from openpilot.system.ui.widgets import Widget, device
 
 
@@ -62,51 +64,40 @@ def _hand_geometry(cx, cy, scale, rgba, outline):
   color = rl.Color(*rgba)
   shadow = rl.Color(0, 0, 0, round(color.a * .75))
   edge = rl.Color(220, 228, 235, color.a)
-  outer = ((61, -37), (66, -38), (71, -31), (73, -23), (76, -17), (78, -5), (78, 3), (86, 17))
-  inner = ((61, -32), (62, -25), (61, -18), (57, -18), (52, -27), (48, -27), (49, -19), (74, 26))
+  # A vertical hand joins an angled forearm. Round the union once per cached
+  # layout; the long palm edges stay vertical and there is no separate thumb.
+  corners = np.array(((62, -34), (78, -34), (78, 5.5), (96, 35), (86, 41), (65.4, 8), (62, 8)), dtype=np.float32)
+  contour = []
+  for i, corner in enumerate(corners):
+    before, after = corners[i - 1] - corner, corners[(i + 1) % len(corners)] - corner
+    before_length, after_length = np.linalg.norm(before), np.linalg.norm(after)
+    inset = min(2.5, before_length / 4, after_length / 4)
+    start, end = corner + before * (inset / before_length), corner + after * (inset / after_length)
+    for t in (0., .5, 1.):
+      contour.append((1 - t) ** 2 * start + 2 * (1 - t) * t * corner + t ** 2 * end)
   shapes = []
   for side in (-1, 1):
-    def point(p, side=side):
-      return rl.Vector2(cx + side * p[0] * scale, cy + p[1] * scale)
-
-    def band(a, b, c, d, tint, side=side):
-      # A single strip draws the two original triangles in mirrored winding.
-      shapes.append(((a, c, b, d) if side == -1 else (a, b, c, d), tint))
-
-    points = [point(p) for p in outer + inner[::-1]]
-    contour = list(zip(points, points[1:] + points[:1], strict=True))
+    points = [rl.Vector2(cx + side * x * scale, cy + y * scale) for x, y in contour]
+    grip = np.array([(p.x, p.y) for p in points], dtype=np.float32)
+    border = (*points, points[0])
     if not outline:
-      shapes.extend((line, shadow) for line in contour)
-    for i in range(len(outer) - 1):
-      band(point(outer[i]), point(inner[i]), point(outer[i + 1]), point(inner[i + 1]), color)
+      shapes.append(('stroke', border, shadow))
+    # One union polygon prevents the hand/forearm join from being blended twice.
+    shapes.append(('grip', grip, color))
     if outline:
-      # Leave the wrist open where it joins the forearm.
-      shapes.extend((line, edge) for i, line in enumerate(contour) if i != len(outer) - 1)
-
-    def along(start, end, t, project=point):
-      return project((start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t))
-
-    a, b = point(outer[-1]), point(inner[-1])
-    for i in range(24):
-      t = (i + 1) / 24
-      c, d = along(outer[-1], (94, 42), t), along(inner[-1], (83, 42), t)
-      alpha = round(color.a * (1 - ((i + .5) / 24) ** 1.3))
-      band(a, b, c, d, rl.Color(color.r, color.g, color.b, alpha))
-      if outline:
-        fading_edge = rl.Color(edge.r, edge.g, edge.b, alpha)
-        shapes.extend((((a, c), fading_edge), ((b, d), fading_edge)))
-      a, b = c, d
+      shapes.append(('stroke', border, edge))
   return shapes
 
 
 def draw_steering_hands(center, scale, color, outline=False):
-  """Filled grips with a bright unavailable outline and fading forearms."""
+  """Rounded vertical grips and solid forearms with a bright unavailable outline."""
   width = (2.5 if outline else 3) * scale
-  for points, tint in _hand_geometry(center.x, center.y, scale, (color.r, color.g, color.b, color.a), outline):
-    if len(points) == 2:
-      rl.draw_line_ex(points[0], points[1], width, tint)
+  rect = rl.Rectangle(center.x - 96 * scale, center.y - 96 * scale, 192 * scale, 192 * scale)
+  for kind, points, tint in _hand_geometry(center.x, center.y, scale, (color.r, color.g, color.b, color.a), outline):
+    if kind == 'stroke':
+      rl.draw_spline_linear(points, len(points), width, tint)
     else:
-      rl.draw_triangle_strip(points, 4, tint)
+      draw_polygon(rect, points, tint)
 
 
 def button_colors(state, pressed=False, now=None):
