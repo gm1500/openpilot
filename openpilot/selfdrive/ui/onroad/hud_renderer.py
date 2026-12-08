@@ -1,8 +1,12 @@
 import raylib_nb as rl
 from dataclasses import dataclass
 from openpilot.common.constants import CV
+from openpilot.selfdrive.ui import UI_BORDER_SIZE
+from openpilot.selfdrive.ui.onroad.gap_lane_button import GapLaneButton
+from openpilot.selfdrive.ui.onroad.e2e_button import E2EButton
+from openpilot.selfdrive.ui.onroad.speed_limit import SpeedLimitButton
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
-from openpilot.system.ui.lib.application import gui_app, FontWeight
+from openpilot.system.ui.lib.application import FontWeight, MousePos, font_fallback, gui_app
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.lib.text_measure import measure_text_cached
 from openpilot.system.ui.widgets import Widget
@@ -10,14 +14,14 @@ from openpilot.system.ui.widgets import Widget
 # Constants
 SET_SPEED_NA = 255
 KM_TO_MILE = 0.621371
-CRUISE_DISABLED_CHAR = '–'
 
 
 @dataclass(frozen=True)
 class UIConfig:
   header_height: int = 300
-  set_speed_width_metric: int = 200
-  set_speed_width_imperial: int = 172
+  border_size: int = 30
+  button_size: int = 192
+  set_speed_width: int = 180
   set_speed_height: int = 204
 
 
@@ -25,21 +29,14 @@ class UIConfig:
 class FontSizes:
   current_speed: int = 176
   speed_unit: int = 66
-  max_speed: int = 40
-  set_speed: int = 90
 
 
 @dataclass(frozen=True)
 class Colors:
   WHITE = rl.WHITE
-  DISENGAGED = rl.Color(145, 155, 149, 255)
-  OVERRIDE = rl.Color(145, 155, 149, 255)  # Added
   ENGAGED = rl.Color(128, 216, 166, 255)
   GREY = rl.Color(166, 166, 166, 255)
-  DARK_GREY = rl.Color(114, 114, 114, 255)
-  BLACK_TRANSLUCENT = rl.Color(0, 0, 0, 166)
   WHITE_TRANSLUCENT = rl.Color(255, 255, 255, 200)
-  BORDER_TRANSLUCENT = rl.Color(255, 255, 255, 75)
   HEADER_GRADIENT_START = rl.Color(0, 0, 0, 114)
   HEADER_GRADIENT_END = rl.BLANK
 
@@ -49,19 +46,73 @@ FONT_SIZES = FontSizes()
 COLORS = Colors()
 
 
+class CurrentSpeedButton(Widget):
+  SPEED_CENTER_Y = 180
+  UNIT_CENTER_Y = 290
+
+  def __init__(self):
+    super().__init__()
+    self.speed = 0.0
+    self._hidden = ui_state.params.get_bool("HudSpeedHidden")
+    self._font_bold = gui_app.font(FontWeight.BOLD)
+    self._font_medium = gui_app.font(FontWeight.MEDIUM)
+    self.set_click_callback(self._toggle)
+
+  @property
+  def unit(self) -> str:
+    return tr("km/h") if ui_state.is_metric else tr("mph")
+
+  def bounds_for_hud(self, rect: rl.Rectangle) -> rl.Rectangle:
+    # The HUD is inset, but the touch target begins at the top edge of the display.
+    top = rect.y - UI_BORDER_SIZE
+    width = measure_text_cached(self._font_bold, "000", FONT_SIZES.current_speed).x
+    unit = self.unit
+    unit_height = measure_text_cached(self._font_medium, unit, FONT_SIZES.speed_unit).y
+    # Distance from the line center to the lower ink edge in the Inter unit labels.
+    # For other labels use the full line box.
+    descent = .5
+    if font_fallback(self._font_medium) is self._font_medium:
+      if unit == "km/h":
+        descent = .40
+      elif unit == "mph":
+        descent = .475
+    else:
+      width += 6  # Noto digits overhang their measured advance by up to 3 px per side.
+    height = self.UNIT_CENTER_Y + round(unit_height * descent)
+    return rl.Rectangle(rect.x + (rect.width - width) / 2, top, width, height)
+
+  def _toggle(self):
+    self._hidden = not self._hidden
+    ui_state.params.put_bool("HudSpeedHidden", self._hidden, block=True)
+
+  def _render(self, rect: rl.Rectangle) -> None:
+    if self._hidden:
+      return
+
+    speed_text = str(round(self.speed))
+    speed_size = measure_text_cached(self._font_bold, speed_text, FONT_SIZES.current_speed)
+    speed_pos = rl.Vector2(rect.x + (rect.width - speed_size.x) / 2, rect.y + self.SPEED_CENTER_Y - speed_size.y / 2)
+    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, COLORS.WHITE)
+
+    unit_text = self.unit
+    unit_size = measure_text_cached(self._font_medium, unit_text, FONT_SIZES.speed_unit)
+    unit_pos = rl.Vector2(rect.x + (rect.width - unit_size.x) / 2, rect.y + self.UNIT_CENTER_Y - unit_size.y / 2)
+    rl.draw_text_ex(self._font_medium, unit_text, unit_pos, FONT_SIZES.speed_unit, 0, COLORS.WHITE_TRANSLUCENT)
+
+
 class HudRenderer(Widget):
   def __init__(self):
     super().__init__()
     """Initialize the HUD renderer."""
     self.is_cruise_set: bool = False
-    self.is_cruise_available: bool = True
     self.set_speed: float = SET_SPEED_NA
     self.speed: float = 0.0
     self.v_ego_cluster_seen: bool = False
 
-    self._font_semi_bold: rl.Font = gui_app.font(FontWeight.SEMI_BOLD)
-    self._font_bold: rl.Font = gui_app.font(FontWeight.BOLD)
-    self._font_medium: rl.Font = gui_app.font(FontWeight.MEDIUM)
+    self._current_speed_button = self._child(CurrentSpeedButton())
+    self._speed_limit_button = self._child(SpeedLimitButton())
+    self._gap_lane_button = self._child(GapLaneButton())
+    self._e2e_button = self._child(E2EButton())
 
   def _update_state(self) -> None:
     """Update HUD state based on car state and controls state."""
@@ -76,7 +127,6 @@ class HudRenderer(Widget):
 
     self.set_speed = car_state.vCruiseCluster
     self.is_cruise_set = 0 < self.set_speed < SET_SPEED_NA
-    self.is_cruise_available = self.set_speed != -1
 
     if self.is_cruise_set and not ui_state.is_metric:
       self.set_speed *= KM_TO_MILE
@@ -99,62 +149,27 @@ class HudRenderer(Widget):
       COLORS.HEADER_GRADIENT_END,
     )
 
-    if self.is_cruise_available:
-      self._draw_set_speed(rect)
+    self._draw_set_speed(rect)
 
-    self._draw_current_speed(rect)
+    self._current_speed_button.speed = self.speed
+    self._current_speed_button.render(self._current_speed_button.bounds_for_hud(rect))
+
+    lane_icon_x = rect.x + rect.width - UI_CONFIG.border_size - UI_CONFIG.button_size
+    lane_icon_y = rect.y + rect.height - UI_CONFIG.border_size - UI_CONFIG.button_size
+    self._gap_lane_button.render(rl.Rectangle(lane_icon_x, lane_icon_y, UI_CONFIG.button_size, UI_CONFIG.button_size))
+    self._e2e_button.render(rl.Rectangle(lane_icon_x, rect.y + UI_CONFIG.border_size, UI_CONFIG.button_size, UI_CONFIG.button_size))
+
+  def user_interacting(self, pos: MousePos) -> bool:
+    # Children process the whole event batch first. Route each road press by its
+    # own position, even if that speed tap has already ended or been cancelled.
+    return (rl.check_collision_point_rec(rl.Vector2(*pos), self._current_speed_button.rect) or self._gap_lane_button.is_pressed or
+            self._speed_limit_button.is_pressed or self._e2e_button.is_pressed)
 
   def _draw_set_speed(self, rect: rl.Rectangle) -> None:
-    """Draw the MAX speed indicator box."""
-    set_speed_width = UI_CONFIG.set_speed_width_metric if ui_state.is_metric else UI_CONFIG.set_speed_width_imperial
-    x = rect.x + 60 + (UI_CONFIG.set_speed_width_imperial - set_speed_width) // 2
-    y = rect.y + 45
-
-    set_speed_rect = rl.Rectangle(x, y, set_speed_width, UI_CONFIG.set_speed_height)
-    rl.draw_rectangle_rounded(set_speed_rect, 0.35, 10, COLORS.BLACK_TRANSLUCENT)
-    rl.draw_rectangle_rounded_lines_ex(set_speed_rect, 0.35, 10, 6, COLORS.BORDER_TRANSLUCENT)
-
-    max_color = COLORS.GREY
-    set_speed_color = COLORS.DARK_GREY
+    set_color = COLORS.GREY
     if self.is_cruise_set:
-      set_speed_color = COLORS.WHITE
-      if ui_state.status == UIStatus.ENGAGED:
-        max_color = COLORS.ENGAGED
-      elif ui_state.status == UIStatus.DISENGAGED:
-        max_color = COLORS.DISENGAGED
-      elif ui_state.status == UIStatus.OVERRIDE:
-        max_color = COLORS.OVERRIDE
-
-    max_text = tr("MAX")
-    max_text_width = measure_text_cached(self._font_semi_bold, max_text, FONT_SIZES.max_speed).x
-    rl.draw_text_ex(
-      self._font_semi_bold,
-      max_text,
-      rl.Vector2(x + (set_speed_width - max_text_width) / 2, y + 27),
-      FONT_SIZES.max_speed,
-      0,
-      max_color,
-    )
-
-    set_speed_text = CRUISE_DISABLED_CHAR if not self.is_cruise_set else str(round(self.set_speed))
-    speed_text_width = measure_text_cached(self._font_bold, set_speed_text, FONT_SIZES.set_speed).x
-    rl.draw_text_ex(
-      self._font_bold,
-      set_speed_text,
-      rl.Vector2(x + (set_speed_width - speed_text_width) / 2, y + 77),
-      FONT_SIZES.set_speed,
-      0,
-      set_speed_color,
-    )
-
-  def _draw_current_speed(self, rect: rl.Rectangle) -> None:
-    """Draw the current vehicle speed and unit."""
-    speed_text = str(round(self.speed))
-    speed_text_size = measure_text_cached(self._font_bold, speed_text, FONT_SIZES.current_speed)
-    speed_pos = rl.Vector2(rect.x + rect.width / 2 - speed_text_size.x / 2, 180 - speed_text_size.y / 2)
-    rl.draw_text_ex(self._font_bold, speed_text, speed_pos, FONT_SIZES.current_speed, 0, COLORS.WHITE)
-
-    unit_text = tr("km/h") if ui_state.is_metric else tr("mph")
-    unit_text_size = measure_text_cached(self._font_medium, unit_text, FONT_SIZES.speed_unit)
-    unit_pos = rl.Vector2(rect.x + rect.width / 2 - unit_text_size.x / 2, 290 - unit_text_size.y / 2)
-    rl.draw_text_ex(self._font_medium, unit_text, unit_pos, FONT_SIZES.speed_unit, 0, COLORS.WHITE_TRANSLUCENT)
+      set_color = COLORS.ENGAGED if ui_state.status == UIStatus.ENGAGED else COLORS.WHITE
+    sign = rl.Rectangle(rect.x + 56, rect.y + 45, UI_CONFIG.set_speed_width, UI_CONFIG.set_speed_height)
+    self._speed_limit_button.set_speed = self.set_speed if self.is_cruise_set else None
+    self._speed_limit_button.set_color = set_color
+    self._speed_limit_button.render(sign)

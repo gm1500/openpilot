@@ -7,11 +7,11 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
+from openpilot.selfdrive.ui.onroad.lead_geometry import project_lead_bar
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, CLIP_MARGIN, MAX_DRAW_DISTANCE, STOCK_PATH_GRADIENT
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
-LEAD_BAR_LENGTH = 10.0  # px
 LEAD_BAR_WIDTH = 1.8  # m
 LANE_EDGES = (-1.8, 1.8)  # m, a 3.6 m lane for a stop bar without lane lines
 LANE_LINE_PROB = 0.5
@@ -199,18 +199,7 @@ class ModelRenderer(BaseModelRenderer):
       self._stop_point.bar = self._get_lead_bar(lane, d_stop, 0.0, edges)
 
   def _get_lead_bar(self, lane, d_rel, y_rel, edges=(-LEAD_BAR_WIDTH / 2, LEAD_BAR_WIDTH / 2)):
-    # bar on the road behind the lead, following the lane
-    x = np.array([d_rel, d_rel - min(6.0, 0.25 * d_rel)])
-    y = np.interp(x, lane[:, 0], lane[:, 1]) - np.interp(d_rel, lane[:, 0], lane[:, 1]) - y_rel
-    z = np.interp(x, self._path.raw_points[:, 0], self._path.raw_points[:, 2]) + self._path_offset_z
-    corners = np.vstack((np.column_stack((x, y + edges[0], z)), np.column_stack((x, y + edges[1], z))[::-1]))
-    pts = self._car_space_transform @ corners.T
-    bar = (pts[:2] / pts[2]).T
-
-    far, near = bar[[0, 3]], bar[[1, 2]]
-    length = np.linalg.norm(near.mean(axis=0) - far.mean(axis=0))
-    bar[[1, 2]] = far + (near - far) * np.clip(length, 3.0, LEAD_BAR_LENGTH) / length
-    return bar.astype(np.float32)
+    return project_lead_bar(lane, d_rel, y_rel, self._path_offset_z, self._car_space_transform, edges)
 
   def _get_ll_color(self, prob: float, adjacent: bool, left: bool):
     alpha = np.clip(prob, 0.0, 0.7) * self._visible
@@ -241,7 +230,9 @@ class ModelRenderer(BaseModelRenderer):
         continue
 
       color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1))
-      draw_polygon(self._rect, lane_line.projected_points + offset, color)
+      if i in (1, 2) and ui_state.lane_policy_line_color is not None:
+        color = rl.Color(*ui_state.lane_policy_line_color, color.a)
+      self._draw_overlay(lane_line.projected_points + offset, color)
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
@@ -249,7 +240,7 @@ class ModelRenderer(BaseModelRenderer):
 
       # if closest lane lines are not confident, make road edges green
       color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), float(self._lane_line_probs[i + 1]) < 0.25, i == 0)
-      draw_polygon(self._rect, road_edge.projected_points + offset, color)
+      self._draw_overlay(road_edge.projected_points + offset, color)
 
   def _draw_path(self):
     if not self._path.projected_points.size:
@@ -258,11 +249,11 @@ class ModelRenderer(BaseModelRenderer):
     path_pts = self._path.projected_points + self._draw_offset()
 
     if not ui_state.has_longitudinal_control:
-      draw_polygon(self._rect, path_pts, gradient=_faded(STOCK_PATH_GRADIENT, self._visible))
+      self._draw_overlay(path_pts, gradient=_faded(STOCK_PATH_GRADIENT, self._visible), path=True)
     elif len(self._path_gradient.colors) > 1:
-      draw_polygon(self._rect, path_pts, gradient=_faded(self._path_gradient, self._visible))
+      self._draw_overlay(path_pts, gradient=_faded(self._path_gradient, self._visible), path=True)
     else:
-      draw_polygon(self._rect, path_pts, rl.Color(255, 255, 255, round(30 * self._visible)))
+      self._draw_overlay(path_pts, rl.Color(255, 255, 255, round(30 * self._visible)), path=True)
 
   def _draw_lead_indicator(self):
     offset = self._draw_offset()

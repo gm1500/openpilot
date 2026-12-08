@@ -6,7 +6,7 @@ from openpilot.selfdrive.ui.mici.widgets.dialog import BigInputDialog
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.cellular_manager import CellularManager
-from openpilot.system.ui.lib.wifi_manager import WifiManager, Network, MeteredType
+from openpilot.system.ui.lib.wifi_manager import WifiManager, Network, MeteredType, ConnectStatus
 from openpilot.system.ui.widgets.scroller import NavScroller
 
 
@@ -14,12 +14,13 @@ class NetworkLayoutMici(NavScroller):
   def __init__(self):
     super().__init__()
 
-    self._wifi_manager = WifiManager()
+    self._wifi_manager = WifiManager(auto_tethering=True)
     self._wifi_manager.set_active(False)
     self._wifi_ui = WifiUIMici(self._wifi_manager)
 
     self._wifi_manager.add_callbacks(
       networks_updated=self._on_network_updated,
+      state_changed=self._on_state_changed,
     )
 
     # ******** Tethering ********
@@ -31,6 +32,8 @@ class NetworkLayoutMici(NavScroller):
 
     self._tethering_toggle_btn = BigToggle("enable tethering", "", toggle_callback=tethering_toggle_callback,
                                            description="Share the device's internet connection through a Wi-Fi hotspot.")
+    self._auto_tethering_btn = BigParamControl("automatic tethering", "AutoTethering",
+                                               description="Turn tethering on while driving and off when parked, then scan and reconnect to saved Wi-Fi.")
 
     def tethering_password_callback(password: str):
       if password:
@@ -96,6 +99,7 @@ class NetworkLayoutMici(NavScroller):
       self._esim_button,
       self._network_metered_btn,
       self._tethering_toggle_btn,
+      self._auto_tethering_btn,
       self._tethering_password_btn,
       # /* Advanced settings
       self._roaming_btn,
@@ -103,9 +107,11 @@ class NetworkLayoutMici(NavScroller):
       self._cellular_metered_btn,
       # */
     ])
+    self._on_state_changed()
 
   def _update_state(self):
     super()._update_state()
+    self._auto_tethering_btn.refresh()
 
     show_cell_settings = not ui_state.prime_state.is_full_prime()
     self._wifi_manager.set_ipv4_forward(show_cell_settings)
@@ -141,11 +147,14 @@ class NetworkLayoutMici(NavScroller):
     gui_app.push_widget(dlg)
 
   def _on_network_updated(self, networks: list[Network]):
+    self._on_state_changed()
+
+  def _on_state_changed(self):
     # Update tethering state
     tethering_active = self._wifi_manager.is_tethering_active()
-    # TODO: use real signals (like activated/settings changed, etc.) to speed up re-enabling buttons
-    self._tethering_toggle_btn.set_enabled(True)
-    self._tethering_password_btn.set_enabled(True)
+    ready = self._wifi_manager.wifi_state.status != ConnectStatus.CONNECTING
+    self._tethering_toggle_btn.set_enabled(ready)
+    self._tethering_password_btn.set_enabled(ready)
     self._network_metered_btn.set_enabled(lambda: not tethering_active and bool(self._wifi_manager.ipv4_address))
     self._tethering_toggle_btn.set_checked(tethering_active)
 
