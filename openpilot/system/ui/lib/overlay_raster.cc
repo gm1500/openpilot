@@ -313,6 +313,12 @@ extern "C" int overlay_raster_abi_version() {
   return 2;
 }
 
+// ABI-compatible fixes still need a freshness check: revision 1 includes the
+// robust cap direction that prevents an almost-tangent path from going blank.
+extern "C" int overlay_raster_revision() {
+  return 1;
+}
+
 // pixels points at the TOP-LEFT pixel; row_stride is signed, in bytes. The
 // caller retains the writable premultiplied RGBA8 buffer until this returns.
 // xy is an even ribbon: near-left through far-left, then far-right through

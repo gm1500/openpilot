@@ -25,12 +25,18 @@ def _load_function(name):
     version.restype = ctypes.c_int
     if version() != 2:
       raise OSError('Unsupported overlay rasterizer ABI')
+    revision = lib.overlay_raster_revision
+    revision.argtypes = []
+    revision.restype = ctypes.c_int
+    if revision() != 1:
+      raise OSError('Unsupported overlay rasterizer revision')
     function = getattr(lib, name)
   except (OSError, AttributeError):
     # A source-only checkout or stale library can still run before rebuilding.
     cloudlog.warning(f'Native {name} unavailable or out of date; using raylib drawing')
     return None
   function.restype = ctypes.c_int
+  cloudlog.info(f'Native {name} loaded: ABI 2, renderer revision 1')
   return function
 
 
