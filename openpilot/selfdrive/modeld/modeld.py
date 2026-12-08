@@ -399,7 +399,12 @@ def main(demo=False):
       meta_extra = meta_main
 
     sm.update(0)
-    desire = DH.desire
+    # Settings are sampled together so inference and the state update use the
+    # same permission. AOL-only maneuvers require the separate opt-in.
+    nudgeless = bool(params.get("NudgelessLaneChange", return_default=True))
+    aol_nudgeless = bool(params.get("AolNudgelessLaneChange", return_default=True))
+    desire = DH.prepare_model_desire(sm['carState'], sm['carControl'].latActive,
+                                    cruise_enabled=sm['carControl'].enabled, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
@@ -496,7 +501,8 @@ def main(demo=False):
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob)
+      DH.update(sm['carState'], sm['carControl'].latActive, lane_change_prob,
+                cruise_enabled=sm['carControl'].enabled, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

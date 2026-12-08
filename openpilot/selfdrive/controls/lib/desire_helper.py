@@ -23,7 +23,15 @@ class DesireHelper:
   def get_lane_change_direction(CS):
     return LaneChangeDirection.left if CS.leftBlinker else LaneChangeDirection.right
 
-  def update(self, carstate, lateral_active, lane_change_prob):
+  def prepare_model_desire(self, carstate, lateral_active, *, cruise_enabled, nudgeless=True, aol_nudgeless=False):
+    # Clear permission before inference too, including frames without a model
+    # output, so a disabled maneuver cannot leave a stale desire pulse behind.
+    if not lateral_active or not (cruise_enabled or (nudgeless and aol_nudgeless)):
+      self.update(carstate, lateral_active, 1., cruise_enabled=cruise_enabled,
+                  nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
+    return self.desire
+
+  def update(self, carstate, lateral_active, lane_change_prob, *, cruise_enabled=True, nudgeless=True, aol_nudgeless=False):
     v_ego = carstate.vEgo
     one_blinker = carstate.leftBlinker != carstate.rightBlinker
     below_lane_change_speed = v_ego < LANE_CHANGE_SPEED_MIN
@@ -32,7 +40,9 @@ class DesireHelper:
     self.steering_pressed = lateral_active and carstate.steeringPressed and (self.steering_pressed or not self.prev_steering_pressed)
     self.prev_steering_pressed = carstate.steeringPressed
 
-    if not lateral_active or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
+    lane_change_enabled = lateral_active and (cruise_enabled or (nudgeless and aol_nudgeless))
+
+    if not lane_change_enabled or self.lane_change_timer > LANE_CHANGE_TIME_MAX:
       self.lane_change_state = LaneChangeState.off
       self.lane_change_direction = LaneChangeDirection.none
       self.lane_change_timer = 0.0
@@ -58,7 +68,7 @@ class DesireHelper:
           self.lane_change_state = LaneChangeState.off
           self.lane_change_direction = LaneChangeDirection.none
           self.lane_change_timer = 0.0
-        elif torque_applied and not blindspot_detected:
+        elif (torque_applied or nudgeless) and not blindspot_detected:
           self.lane_change_state = LaneChangeState.laneChangeStarting
           self.lane_change_timer = 0.0
 
@@ -74,7 +84,7 @@ class DesireHelper:
             self.lane_change_state = LaneChangeState.off
             self.lane_change_direction = LaneChangeDirection.none
 
-    self.prev_one_blinker = one_blinker and lateral_active
+    self.prev_one_blinker = one_blinker and lane_change_enabled
 
     self.desire = log.Desire.none
     if self.lane_change_state == LaneChangeState.laneChangeStarting:
