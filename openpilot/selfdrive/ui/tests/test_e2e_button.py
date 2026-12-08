@@ -341,6 +341,25 @@ def test_unavailable_hands_have_solid_grey_grips_and_bright_outline(scale, press
   assert all(call.args[2] == 2.5 * scale for call in lines.call_args_list)
 
 
+@pytest.mark.parametrize('scale', [1., 82 / 192])
+@pytest.mark.parametrize('outline', [False, True])
+def test_steering_hand_blocks_have_only_mirrored_outer_top_chamfers(scale, outline):
+  cx, cy = 96., 96.
+  expected = ((62, -34), (72, -34), (78, -28), (78, 5.5),
+              (96, 35), (86, 41), (65.4, 8), (62, 8))
+  shapes = button._hand_geometry(cx, cy, scale, (13, 248, 122, 255), outline)
+  grips = [points for kind, points, _ in shapes if kind == 'grip']
+  borders = [points for kind, points, _ in shapes if kind == 'stroke']
+  assert len(grips) == len(borders) == 2
+  for side, grip, border in zip((-1, 1), grips, borders, strict=True):
+    assert len(grip) == 8 and len(border) == 9
+    for (x, y), point, border_point in zip(expected, grip, border[:-1], strict=True):
+      target = (cx + side * x * scale, cy + y * scale)
+      assert tuple(point) == pytest.approx(target, abs=1e-5)
+      assert (border_point.x, border_point.y) == pytest.approx(target, abs=1e-5)
+    assert (border[0].x, border[0].y) == (border[-1].x, border[-1].y)
+
+
 @pytest.mark.parametrize('speed,available', [(0., False), (9.99, False), (10., True), (10.01, True)])
 def test_silverado_ui_uses_physical_aol_floor_even_with_low_speed_warning_suppressed(widget, speed, available):
   widget.ui.CP = car.CarParams.new_message(

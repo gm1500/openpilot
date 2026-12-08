@@ -64,17 +64,11 @@ def _hand_geometry(cx, cy, scale, rgba, outline):
   color = rl.Color(*rgba)
   shadow = rl.Color(0, 0, 0, round(color.a * .75))
   edge = rl.Color(220, 228, 235, color.a)
-  # A vertical hand joins an angled forearm. Round the union once per cached
-  # layout; the long palm edges stay vertical and there is no separate thumb.
-  corners = np.array(((62, -34), (78, -34), (78, 5.5), (96, 35), (86, 41), (65.4, 8), (62, 8)), dtype=np.float32)
-  contour = []
-  for i, corner in enumerate(corners):
-    before, after = corners[i - 1] - corner, corners[(i + 1) % len(corners)] - corner
-    before_length, after_length = np.linalg.norm(before), np.linalg.norm(after)
-    inset = min(2.5, before_length / 4, after_length / 4)
-    start, end = corner + before * (inset / before_length), corner + after * (inset / after_length)
-    for t in (0., .5, 1.):
-      contour.append((1 - t) ** 2 * start + 2 * (1 - t) * t * corner + t ** 2 * end)
+  # Block-shaped palm and forearm with a single 6 px, 45-degree chamfer
+  # on the outer top corner. Mirroring produces the matching left hand.
+  # Keep all other vertices sharp and preserve the original overall footprint.
+  contour = ((62, -34), (72, -34), (78, -28), (78, 5.5),
+             (96, 35), (86, 41), (65.4, 8), (62, 8))
   shapes = []
   for side in (-1, 1):
     points = [rl.Vector2(cx + side * x * scale, cy + y * scale) for x, y in contour]
@@ -90,7 +84,7 @@ def _hand_geometry(cx, cy, scale, rgba, outline):
 
 
 def draw_steering_hands(center, scale, color, outline=False):
-  """Rounded vertical grips and solid forearms with a bright unavailable outline."""
+  """Block grips with chamfered outer top corners and solid forearms."""
   width = (2.5 if outline else 3) * scale
   rect = rl.Rectangle(center.x - 96 * scale, center.y - 96 * scale, 192 * scale, 192 * scale)
   for kind, points, tint in _hand_geometry(center.x, center.y, scale, (color.r, color.g, color.b, color.a), outline):
