@@ -18,7 +18,7 @@ class TestOverlayLoader(unittest.TestCase):
     # Loading the ABI adapter does not need a window, GUI services or logging IPC.
     modules = {}
     for name, values in {
-      'openpilot.common.swaglog': {'cloudlog': types.SimpleNamespace(warning=Mock())},
+      'openpilot.common.swaglog': {'cloudlog': types.SimpleNamespace(warning=Mock(), info=Mock())},
       'openpilot.system.ui.lib.application': {'gui_app': types.SimpleNamespace(height=270, scale=1.)},
       'openpilot.system.ui.lib.polygon': {'Gradient': object, '_gradient_ramp': Mock(), '_pack': Mock(), 'draw_polygon': Mock()},
     }.items():
@@ -43,11 +43,48 @@ class TestOverlayLoader(unittest.TestCase):
     old_library.overlay_raster.assert_not_called()
 
   def test_current_abi_has_all_thirteen_float_arguments(self):
-    library = types.SimpleNamespace(overlay_raster_abi_version=Mock(return_value=2), overlay_raster=Mock())
+    library = types.SimpleNamespace(overlay_raster_abi_version=Mock(return_value=2),
+                                    overlay_raster_revision=Mock(return_value=1), overlay_raster=Mock())
     with patch.object(ctypes, 'CDLL', return_value=library):
       self.assertIs(self.module._raster(), library.overlay_raster)
     self.assertEqual(library.overlay_raster.argtypes[8:], [ctypes.c_float] * 13)
     self.assertIs(library.overlay_raster.restype, ctypes.c_int)
+
+  def test_compatible_abi_without_cap_fix_revision_falls_back(self):
+    old_library = types.SimpleNamespace(overlay_raster_abi_version=Mock(return_value=2), overlay_raster=Mock())
+    with patch.object(ctypes, 'CDLL', return_value=old_library):
+      self.assertIsNone(self.module._raster())
+    old_library.overlay_raster.assert_not_called()
+
+  def test_unknown_revision_falls_back(self):
+    library = types.SimpleNamespace(overlay_raster_abi_version=Mock(return_value=2),
+                                    overlay_raster_revision=Mock(return_value=0), overlay_raster=Mock())
+    with patch.object(ctypes, 'CDLL', return_value=library):
+      self.assertIsNone(self.module._raster())
+    library.overlay_raster.assert_not_called()
+
+  def test_stale_helper_failure_is_cached(self):
+    old_library = types.SimpleNamespace(overlay_raster_abi_version=Mock(return_value=2), overlay_raster=Mock())
+    with patch.object(ctypes, 'CDLL', return_value=old_library) as load:
+      self.assertIsNone(self.module._raster())
+      self.assertIsNone(self.module._raster())
+    load.assert_called_once()
+    self.module.cloudlog.warning.assert_called_once()
+
+  def test_stale_helper_fallback_keeps_drawing_the_path(self):
+    points = np.array([[10, 20], [10, 10], [20, 10], [20, 20]], np.float32)
+    rect = object()
+    old_library = types.SimpleNamespace(overlay_raster_abi_version=Mock(return_value=2), overlay_raster=Mock())
+    for color, gradient in ((object(), None), (None, object())):
+      with self.subTest(gradient=gradient is not None):
+        with patch.object(ctypes, 'CDLL', return_value=old_library), patch.object(self.module, 'draw_polygon') as draw:
+          self.module.draw_overlay(rect, points, color, gradient=gradient, end_fade=100.)
+        draw.assert_called_once()
+        self.assertIs(draw.call_args.args[0], rect)
+        np.testing.assert_array_equal(draw.call_args.args[1], points)
+        self.assertIs(draw.call_args.args[2], color)
+        self.assertIs(draw.call_args.args[3], gradient)
+    old_library.overlay_raster.assert_not_called()
 
 
 class TestOverlayRaster(unittest.TestCase):
@@ -62,6 +99,9 @@ class TestOverlayRaster(unittest.TestCase):
     cls.library.overlay_raster_abi_version.restype = ctypes.c_int
     if cls.library.overlay_raster_abi_version() != 2:
       raise RuntimeError('Rebuild the native overlay library for ABI version 2')
+    cls.library.overlay_raster_revision.restype = ctypes.c_int
+    if cls.library.overlay_raster_revision() != 1:
+      raise RuntimeError('Rebuild the native overlay library for renderer revision 1')
     cls.raster = cls.library.overlay_raster
     cls.raster.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int64,
                           ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_int] + [ctypes.c_float] * 13
