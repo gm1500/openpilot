@@ -520,7 +520,7 @@ def test_width_margin_bridge_requires_recent_precise_qualification(bad):
 # POC: E2E uncertainty weighted correction and short-path lead stopping.
 from openpilot.selfdrive.modeld.lane_policy import (
   ARM_LINE_PROB, BASELINE_LINE_PROB, LOW_SPEED_MAX_CORRECTION,
-  SHORT_MIN_HORIZON, correction_limit, lane_correction_multiplier, lane_quality, path_uncertainty,
+  SHORT_MIN_HORIZON, correction_limit, lane_assist_visual_weight, lane_correction_multiplier, lane_quality, path_uncertainty,
 )
 
 
@@ -639,3 +639,48 @@ def test_poc_no_uncertainty_replicates_original_poc_target_for_strong_paint():
   raw, _, _ = anchor_correction(data, data['lane_lines'][0, 1:3, :, 0].mean(axis=0),
                                 np.asarray(ModelConstants.X_IDXS), 20.)
   assert 0. < result <= raw + 1e-6
+
+
+def test_poc_visual_weight_is_high_when_model_already_centered():
+  data = perception(offset=0.0, probability=.99, std=.05)
+  data['plan_stds'][0, :, 1] = .02
+  policy = LanePolicy()
+  step(policy, data, frames=60, lateral_active=True)
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.active
+  assert abs(policy.correction) < 1e-9
+  assert state.assistFraction == pytest.approx(0.0, abs=1e-9)
+  assert state.assistWeight > .85
+
+
+@pytest.mark.parametrize('prob,std,low,high', [
+  (.99, .05, .87, .89),
+  (.68, .05, .38, .39),
+  (.99, .28, .39, .42),
+])
+def test_poc_visual_authority_uses_probability_and_precision(prob, std, low, high):
+  data = perception(probability=prob, std=std)
+  m = lane_correction_multiplier(data, 0.)
+  w = lane_assist_visual_weight(data, m)
+  assert low <= w <= high
+
+
+def test_poc_extra_uncertainty_strengthens_display_without_steering_changes():
+  data = perception(offset=.3, probability=.99, std=.05)
+  normal = lane_assist_visual_weight(data, lane_correction_multiplier(data, 0.))
+  strong = lane_assist_visual_weight(data, lane_correction_multiplier(data, 1.))
+  assert normal == pytest.approx(.88)
+  assert strong == pytest.approx(1.)
+  assert strong > normal
+
+
+def test_poc_visual_display_resets_when_lateral_inactive():
+  data = perception(offset=.25, probability=.99, std=.05)
+  policy = LanePolicy()
+  step(policy, data, frames=60, lateral_active=True)
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.assistWeight > .85
+  policy.fill_state(state, True, False, False)
+  assert not state.active and state.assistWeight == 0.0
