@@ -1,7 +1,8 @@
-"""Colour painted lane boundaries from yellow (no applied aid) to green (strong aid).
+"""Painted lane authority: yellow for low trust, green for fully qualified paint.
 
-The UI consumes modeld's actual limited lane contribution. It does not infer
-steering authority or confidence independently from pixels or a UI toggle.
+The UI consumes the policy's trusted-lane weight; it does not estimate
+steering from visible pixels. assistFraction still logs *actual curvature*.
+A green line may require zero steering if E2E is already at lane center.
 """
 PAINT_YELLOW = (244, 195, 58)
 PAINT_GREEN = (82, 225, 126)
@@ -18,5 +19,5 @@ def boundary_colors(state, side, controlling):
   source = str(state.leftSource if side == 0 else state.rightSource)
   if source != 'painted':
     return None, None
-  fraction = state.assistFraction if (state.active and controlling) else 0.0
-  return assist_paint_color(fraction), None
+  weight = state.assistWeight if (state.active and controlling) else 0.0
+  return assist_paint_color(weight), None

@@ -193,6 +193,7 @@ struct LanePolicyState {
   rightSource @4 :BoundarySource;
   assistFraction @5 :Float32; # actual bounded centering curvature divided by current limit
   pathUncertainty @6 :Float32; # model lateral std in metres at lane-policy lookahead
+  assistWeight @7 :Float32; # qualified lane reference authority for UI; separate from actual curvature
   enum BoundarySource {
     none @0;
     painted @1;

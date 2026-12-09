@@ -187,6 +187,29 @@ def lane_correction_multiplier(output: dict[str, np.ndarray], uncertainty: float
     return 0.0
 
 
+def lane_assist_visual_weight(output: dict[str, np.ndarray], multiplier: float) -> float:
+  """Colour indicates trusted lane authority, not the magnitude of steering.
+
+  Strong painted lines look green even when E2E is centered. The final 12
+  percent of the colour ramp indicates additional E2E-uncertainty authority.
+  This value affects the UI only; no control action uses it.
+  """
+  try:
+    stds = np.asarray(output['lane_lines_stds'])
+    if stds.shape != output['lane_lines'].shape:
+      return 0.0
+    near = np.asarray(stds[0, 1:3, 0, 0], dtype=float)
+    if np.any(~np.isfinite(near)) or np.any(near < 0.0) or np.any(near > 0.30):
+      return 0.0
+    base = float(np.clip(multiplier, 0.0, 1.0))
+    extra = float(np.clip((multiplier - 1.0) / MAX_UNCERTAINTY_BOOST, 0.0, 1.0))
+    precision = float(np.clip((0.30 - max(near)) / 0.20, 0.0, 1.0))
+    return float(np.clip((0.88 * base + 0.12 * extra) *
+                         (0.40 + 0.60 * precision), 0.0, 1.0))
+  except (KeyError, IndexError, TypeError, ValueError):
+    return 0.0
+
+
 def path_uncertainty(output: dict[str, np.ndarray], lookahead: float) -> tuple[float, float]:
   """Return lateral std in metres and 0..1 normalized uncertainty at THIS horizon."""
   try:
@@ -306,6 +329,7 @@ class LanePolicy:
     self.arm_time = self.correction = 0.0
     self.assist_limit = MAX_CORRECTION
     self.assist_fraction = 0.0
+    self.assist_weight = 0.0
     self.last_path_std = 0.0
     self.last_lane_quality = 0.0
     self.last_turn_sign = self.last_curve_sign = 0
@@ -502,9 +526,10 @@ class LanePolicy:
     visible = enabled and (self.active or self.arm_time > 0.0)
     state.leftSource = self.left_source if visible else 'none'
     state.rightSource = self.right_source if visible else 'none'
-    # Paint colour shows the actual limited lane contribution, not requested
-    # confidence or the unrelated disengagement-derived model colour.
+    # Keep actual curvature and qualified authority as separate diagnostics.
+    # Green denotes available trusted lane geometry, even with zero correction.
     state.assistFraction = float(self.assist_fraction if state.active else 0.0)
+    state.assistWeight = float(self.assist_weight if state.active else 0.0)
     state.pathUncertainty = float(self.last_path_std if state.active else 0.0)
 
   def update_motion(self, offset: float, geometric_rate: float, allowed: bool,
@@ -654,7 +679,12 @@ class LanePolicy:
       # Preserve 100% of batmobile's original correction for p>=0.92 even
       # when E2E uncertainty is low. Lower p is newly admitted, not old tune.
       # Apply a *positive-only* boost when E2E is uncertain AND paint strong.
-      correction *= lane_correction_multiplier(model_output, uncertainty)
+      multiplier = lane_correction_multiplier(model_output, uncertainty)
+      correction *= multiplier
+      # UI-only colour target: qualified participation, not correction size.
+      visual_target = lane_assist_visual_weight(model_output, multiplier)
+      tau = 0.40 if visual_target > self.assist_weight else 0.20
+      self.assist_weight += (visual_target - self.assist_weight) * (1.0 - math.exp(-self.geometry_dt / tau))
       correction = float(np.clip(correction, -self.assist_limit, self.assist_limit))
       offset, heading = near_geometry(center, x)
       self._track_turn(e2e_curvature)
