@@ -512,3 +512,74 @@ def test_width_margin_bridge_requires_recent_precise_qualification(bad):
   step(policy, data, frames=8 if bad == 'long_gap' else 1)
   assert not policy.active and not policy.blending
   assert policy.learned_width is None
+
+
+# POC: E2E uncertainty weighted correction and short-path lead stopping.
+from openpilot.selfdrive.modeld.lane_policy import (
+  ARM_LINE_PROB, LOW_SPEED_MAX_CORRECTION, MAX_UNCERTAINTY_BOOST,
+  SHORT_MIN_HORIZON, correction_limit, lane_quality, path_uncertainty,
+)
+
+
+def test_poc_low_confidence_paint_qualifies_only_with_good_std():
+  assert ARM_LINE_PROB == .60
+  data = perception(offset=.25, probability=.68, std=.08)
+  policy = LanePolicy()
+  assert step(policy, data, frames=round(ARM_TIME / DT) + 2) > 0
+  assert policy.active
+
+  noisy = perception(offset=.25, probability=.68, std=.34)
+  policy = LanePolicy()
+  assert step(policy, noisy, frames=round(ARM_TIME / DT) + 3) == 0
+  assert not policy.active
+
+
+def test_poc_uncertainty_rises_with_normalized_path_std():
+  data = perception(offset=.3)
+  data['plan_stds'][0, :, 1] = .02
+  std, low = path_uncertainty(data, 40.)
+  assert std == pytest.approx(.02) and low == 0
+  data['plan_stds'][0, :, 1] = .3
+  std, high = path_uncertainty(data, 40.)
+  assert std == pytest.approx(.3) and high == 1
+  assert 0 <= lane_quality(data) <= 1
+
+
+def test_poc_uncertainty_increases_applied_correction_not_caps():
+  confident = perception(offset=.22)
+  uncertain = copy.deepcopy(confident)
+  confident['plan_stds'][0, :, 1] = .03
+  uncertain['plan_stds'][0, :, 1] = .25
+  a, b = LanePolicy(), LanePolicy()
+  for _ in range(35):
+    a_out, b_out = step(a, confident), step(b, uncertain)
+  assert 0 < a_out < b_out <= MAX_CORRECTION
+  assert 0 < a.assist_fraction < b.assist_fraction <= 1
+
+
+def test_poc_short_stopping_path_keeps_low_speed_lane_correction():
+  data = perception(offset=.25, horizon=11.)
+  normal, error, horizon = anchor_correction(data, data['lane_lines'][0, 1:3, :, 0].mean(axis=0),
+                                              np.asarray(ModelConstants.X_IDXS), 5.0)
+  assert horizon >= SHORT_MIN_HORIZON
+  assert normal > 0 and error > 0
+  assert normal <= correction_limit(5.0) <= LOW_SPEED_MAX_CORRECTION
+
+
+def test_poc_too_short_path_does_not_extrapolate_to_recenter():
+  data = perception(offset=.25, horizon=4.)
+  policy = LanePolicy()
+  assert step(policy, data, frames=40, v_ego=5.) == 0
+  assert not policy.active
+
+
+def test_poc_qualification_color_follows_applied_assist():
+  policy, data = LanePolicy(), perception(offset=.3)
+  step(policy, data, frames=40, lateral_active=True)
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.active
+  assert 0 < state.assistFraction <= 1
+  assert state.pathUncertainty >= 0
+  policy.fill_state(state, True, False, False)
+  assert not state.active and state.assistFraction == 0

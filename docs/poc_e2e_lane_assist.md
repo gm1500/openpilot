@@ -1,0 +1,16 @@
+# POC: E2E uncertainty-adaptive lane assistance (Sierra)
+
+Based on batmobile 056bd132547d92e9dff6a28a29374f0240c3808d. Not merged to batmobile.
+
+## Intention
+
+- Two-line probability acquisition/retention is relaxed to 0.60 with model lane std <=0.30 m. The 0.75-s acquisition, width geometry, three-way consensus, line-change guards and conservative learned-width single-line rules remain in place.
+- Lane-line quality scales the existing target correction to prevent weaker paint from gaining full authority. At high lateral E2E uncertainty, qualifying paint is weighted more using a bounded multiplier. Normal highway default behavior remains similar for precise paint.
+- E2E path std is interpreted as an uncertainty estimate, not a calibrated probability that the trajectory is correct. Read raw plan_stds only, not disengagement-derived red/yellow/green.
+- Calibration: in previous F4/F5 active highway data, median yStd at 45 m was ~0.076–0.077 m, 90th percentile ~0.10–0.107 m. Stronger assistance ramps at normalized yStd/distance 0.0022–0.0045 (0.099–0.203 m at 45 m), capped at 75% additional curvature before the existing rate and curvature limits.
+- At speed below 16 m/s, use a short bounded lookahead using existing lane and monotonically increasing E2E position samples; the model prediction is NEVER extrapolated past the stop. At least 8 m shared horizon and three samples are required. Low-speed curvature cap ramps to 0.002 1/m, further limited by 0.25 m/s²; GM steering limits remain downstream. If the path is too short, retain stock E2E rather than invent an anchor.
+- Both painted inner lane lines interpolate yellow (zero *actual* limited correction) to green (larger actual bounded lane contribution) as reported by the policy, not by an independent UI guess. Learned-width lanes are never invented or painted.
+
+## Verification plan
+
+Run modeld lane policy tests, style tests, synthetic short lead stopped path cases, and actual GM rlog replay before any road-use decision. F4/F5 include mostly highway speed and do NOT validate the low-speed threshold; request current slow urban/lead segments before authorizing road steering trials. Telemetry fields in modelV2.lanePolicy: assistFraction and pathUncertainty.

@@ -12,8 +12,10 @@ from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
 from openpilot.selfdrive.modeld.lane_geometry import geometry_consensus
 
 DT = 1.0 / ModelConstants.MODEL_RUN_FREQ
-ARM_LINE_PROB = 0.92
-RETAIN_LINE_PROB = 0.70
+# StarPilot-style two-line admission: lower probability is accepted only with
+# measured low standard deviation and coherent current geometry.
+ARM_LINE_PROB = 0.60
+RETAIN_LINE_PROB = 0.60
 MIN_LANE_WIDTH = 2.6                         # m
 MAX_LANE_WIDTH = 5.2                         # m
 MIN_WIDTH_MARGIN = 0.10                     # m admission margin; upper bound also retained while active
@@ -67,7 +69,16 @@ CURVE_REVERSAL_SPEEDS = (0.0, 100.0 / 3.6)  # m/s; low speed through highway spe
 CURVE_REVERSAL_TIMES = (0.30, 0.05)         # s; POC, rounded to model frames
 TURN_THRESHOLD = 0.00015                    # 1/m, detect meaningful E2E direction changes
 TURN_RELEASE_TIME = 0.35                    # s
-MAX_CORRECTION = 0.00045                    # 1/m
+MAX_CORRECTION = 0.00045                    # 1/m, existing highway limit
+LOW_SPEED_END = 16.0                         # m/s: preserve highway algorithm above this
+SHORT_FIT_START = 3.0                       # m; never extrapolate the model path
+SHORT_MIN_HORIZON = 8.0                     # m; too-short stopped predictions fall back to E2E
+SHORT_MAX_LOOKAHEAD = 30.0                  # m
+LOW_SPEED_MAX_CORRECTION = 0.0020           # 1/m, bounded further by lateral acceleration
+UNCERTAINTY_ONSET_PER_M = 0.0022            # F4/F5 ~90th percentile at 45m
+UNCERTAINTY_FULL_PER_M = 0.0045             # F5 large-error excursions
+MAX_UNCERTAINTY_BOOST = 0.75                # multiply only qualified corrections
+
 ENGAGE_STEP, RELEASE_STEP = 0.00008, 0.00020 # 1/m per model frame
 CORRECTION_DEADBAND = 0.000012               # 1/m
 MAX_LANE_CHANGE_PROB = 0.10
@@ -126,6 +137,54 @@ def blend_path(center: np.ndarray, e2e: np.ndarray, x: np.ndarray) -> tuple[np.n
   return aligned + anchor_gain(x) * (center - aligned), float(heading)
 
 
+def correction_limit(speed: float) -> float:
+  """Allow stronger slow-speed lateral corrections, still bounded by 0.25 m/s²."""
+  ramp = float(np.clip((LOW_SPEED_END - speed) / 8.0, 0.0, 1.0))
+  return float(min(MAX_CORRECTION + (LOW_SPEED_MAX_CORRECTION - MAX_CORRECTION) * ramp,
+                   .25 / max(speed * speed, 1.0)))
+
+
+def lane_quality(output: dict[str, np.ndarray]) -> float:
+  """Low-probability paint is admitted only with credible near-field variance."""
+  try:
+    probs = inner_probs(output)
+    lines = np.asarray(output['lane_lines_stds'])
+    if lines.shape != output['lane_lines'].shape:
+      return 0.0
+    std = np.asarray(lines[0, 1:3, 0, 0], dtype=float)
+    if np.any(~np.isfinite(std)) or np.any(std < 0.0):
+      return 0.0
+    probability = float(np.clip((min(probs) - ARM_LINE_PROB) / (0.92 - ARM_LINE_PROB), 0.0, 1.0))
+    precision = float(np.clip((0.30 - max(std)) / 0.20, 0.0, 1.0))
+    return probability * precision
+  except (KeyError, IndexError, TypeError, ValueError):
+    return 0.0
+
+
+def path_uncertainty(output: dict[str, np.ndarray], lookahead: float) -> tuple[float, float]:
+  """Return lateral std in metres and 0..1 normalized uncertainty at THIS horizon."""
+  try:
+    pos = np.asarray(output['plan'][0, :, Plan.POSITION], dtype=float)
+    stds = np.asarray(output['plan_stds'][0, :, Plan.POSITION], dtype=float)
+    px, sy = pos[:, 0], stds[:, 1]
+    good = np.isfinite(px) & np.isfinite(sy) & (sy >= 0.0)
+    px, sy = px[good], sy[good]
+    if len(px) < 2:
+      return 0.0, 0.0
+    stop = np.flatnonzero(np.diff(px) <= 0.0)
+    if stop.size:
+      px, sy = px[:stop[0] + 1], sy[:stop[0] + 1]
+    if len(px) < 2 or not px[0] <= lookahead <= px[-1]:
+      return 0.0, 0.0
+    std = float(np.interp(lookahead, px, sy))
+    normalized = std / max(lookahead, 1.0)
+    assist = float(np.clip((normalized - UNCERTAINTY_ONSET_PER_M) /
+                           (UNCERTAINTY_FULL_PER_M - UNCERTAINTY_ONSET_PER_M), 0.0, 1.0))
+    return std, assist
+  except (KeyError, IndexError, TypeError, ValueError):
+    return 0.0, 0.0
+
+
 def anchor_correction(output: dict[str, np.ndarray], center: np.ndarray, x: np.ndarray, speed: float) -> tuple[float, float, float]:
   position = np.asarray(output['plan'][0, :, Plan.POSITION], dtype=np.float64)
   if position.ndim != 2 or position.shape[1] < 2:
@@ -133,6 +192,26 @@ def anchor_correction(output: dict[str, np.ndarray], center: np.ndarray, x: np.n
   plan_x, plan_y = position[:, 0], position[:, 1]
   valid = np.isfinite(plan_x) & np.isfinite(plan_y)
   plan_x, plan_y = plan_x[valid], plan_y[valid]
+  # At low speed the model can stop the path behind a lead vehicle. Use only
+  # the valid monotonic prefix and never extrapolate beyond the planned stop.
+  if speed < LOW_SPEED_END:
+    stopped = np.flatnonzero(np.diff(plan_x) <= 0.0)
+    if stopped.size:
+      plan_x, plan_y = plan_x[:stopped[0] + 1], plan_y[:stopped[0] + 1]
+    if len(plan_x) < 4:
+      raise ValueError("short E2E path has too few monotonic samples")
+    fit = (x >= SHORT_FIT_START) & (x <= min(SHORT_MAX_LOOKAHEAD, plan_x[-1]))
+    if np.count_nonzero(fit) < 3 or x[fit][-1] < SHORT_MIN_HORIZON or plan_x[0] > x[fit][0]:
+      raise ValueError("short path lacks a safe shared lane horizon")
+    lookahead = min(float(np.clip(2.0 * speed, SHORT_MIN_HORIZON, SHORT_MAX_LOOKAHEAD)), float(x[fit][-1]))
+    fx = x[fit]
+    residual = center[fit] - np.interp(fx, plan_x, plan_y)
+    if not np.isfinite(residual).all():
+      raise ValueError("invalid short-path lane residual")
+    weights = np.exp(-0.5 * ((fx - lookahead) / max(3.0, lookahead * 0.30)) ** 2)
+    error = float(np.dot(weights, residual) / weights.sum())
+    correction = float(np.clip(2.0 * error / lookahead ** 2, -correction_limit(speed), correction_limit(speed)))
+    return correction, error, lookahead
   if plan_x.shape[0] < 4 or np.any(np.diff(plan_x) <= 0.0):
     raise ValueError("E2E position path is not a finite increasing path")
   fit = (x >= ANCHOR_FIT_START) & (x <= ANCHOR_FALLBACK_END)
@@ -199,6 +278,10 @@ class LanePolicy:
     self.curve_release_frames = 0
     self.active = False
     self.arm_time = self.correction = 0.0
+    self.assist_limit = MAX_CORRECTION
+    self.assist_fraction = 0.0
+    self.last_path_std = 0.0
+    self.last_lane_quality = 0.0
     self.last_turn_sign = self.last_curve_sign = 0
     self.turn_release = 0.0
     self.learned_width = None
@@ -282,7 +365,10 @@ class LanePolicy:
     self.width_travel += max(0., speed) * self.geometry_dt
     center, strong = None, False
     if valid_left and valid_right:
-      strong = min(left_prob, right_prob) >= ARM_LINE_PROB
+      # Keep old strong-paint behavior for models without std output; the new
+      # >=0.60 lower admission requires BOTH fresh lines at <=0.30 m std.
+      std_qualified = np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.) & (near_stds <= .30))
+      strong = min(left_prob, right_prob) >= ARM_LINE_PROB and (std_qualified or min(left_prob, right_prob) >= .92)
       width, valid_width = lane_width(left, right, fit, retaining=self.active and strong)
       trusted_width = (self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
                        self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE and
@@ -294,13 +380,13 @@ class LanePolicy:
         # lane. Keep the active width bounds instead of reapplying cold admission
         # margins; use the current midpoint, never a frozen path.
         _, valid_width = lane_width(left, right, fit, retaining=True)
-      if not valid_width and self.active and strong:
+      if not valid_width and self.active and strong and min(left_prob, right_prob) >= .92:
         # A narrow estimate needs precise near-field paint and near-parallel
         # geometry across the current fit; no previous width is carried over.
         if stds.shape == output['lane_lines'].shape:
           if np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.0) & (near_stds <= NARROW_RETAIN_STD)):
             _, valid_width = lane_width(left, right, fit, stable_narrow=True)
-      if (not valid_width and self.active and strong and trusted_width and self.geometry_consensus == 'all' and
+      if (not valid_width and self.active and strong and min(left_prob, right_prob) >= .92 and trusted_width and self.geometry_consensus == 'all' and
           np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.) & (near_stds <= NARROW_RETAIN_STD))):
         # A precise, parallel estimate can straddle the 2.50 m threshold by a
         # few centimetres. Retain only a recently learned lane and current
@@ -385,6 +471,10 @@ class LanePolicy:
     visible = enabled and (self.active or self.arm_time > 0.0)
     state.leftSource = self.left_source if visible else 'none'
     state.rightSource = self.right_source if visible else 'none'
+    # Paint colour shows the actual limited lane contribution, not requested
+    # confidence or the unrelated disengagement-derived model colour.
+    state.assistFraction = float(self.assist_fraction if state.active else 0.0)
+    state.pathUncertainty = float(self.last_path_std if state.active else 0.0)
 
   def update_motion(self, offset: float, geometric_rate: float, allowed: bool,
                     frame_time: float | None = None) -> tuple[float, bool]:
@@ -525,6 +615,14 @@ class LanePolicy:
         self.active = True
 
       correction, error, lookahead = anchor_correction(model_output, center, x, v_ego)
+      self.assist_limit = correction_limit(v_ego)
+      self.last_lane_quality = lane_quality(model_output)
+      self.last_path_std, uncertainty = path_uncertainty(model_output, lookahead)
+      # Higher uncertainty gives strong, internally consistent paint more say.
+      # Even 0.60-probability paint cannot receive full steering authority.
+      reliability = 0.25 + 0.75 * self.last_lane_quality
+      correction *= reliability * (1.0 + MAX_UNCERTAINTY_BOOST * uncertainty * self.last_lane_quality)
+      correction = float(np.clip(correction, -self.assist_limit, self.assist_limit))
       offset, heading = near_geometry(center, x)
       self._track_turn(e2e_curvature)
       feedback_allowed = (lateral_active and not steering_pressed and strong and
@@ -538,11 +636,12 @@ class LanePolicy:
       if guarded:
         rate, ready = geometric_rate, False
       correction += self.update_bias(offset, rate, correction, feedback_allowed and ready)
-      correction = float(np.clip(correction, -MAX_CORRECTION, MAX_CORRECTION))
+      correction = float(np.clip(correction, -self.assist_limit, self.assist_limit))
       # Smooth entry, with faster release when an old correction becomes stale.
       releasing = abs(correction) < abs(self.correction) or correction * self.correction < 0.0
       step = RELEASE_STEP if releasing else ENGAGE_STEP
       self.correction += float(np.clip(correction - self.correction, -step, step))
+      self.assist_fraction = float(np.clip(abs(self.correction) / max(self.assist_limit, 1e-9), 0.0, 1.0))
       self._record(lookahead, error, e2e_curvature, offset, rate, geometric_rate, ready)
       self.error_logged = False
       self._mode("E2E path fit")
