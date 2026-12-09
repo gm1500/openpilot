@@ -339,13 +339,20 @@ class LanePolicy:
   def _centerline(self, output: dict[str, np.ndarray], x: np.ndarray, speed: float = 0.) -> tuple[np.ndarray | None, bool]:
     left, right = output['lane_lines'][0, 1:3, :, 0].astype(np.float64)
     left_prob, right_prob = inner_probs(output)
-    fit = (x >= WIDTH_FIT_START) & (x <= WIDTH_FIT_END)
+    # Do not qualify a 10 m lead-limited path using hallucinated geometry at 55 m.
+    fit_start = SHORT_FIT_START if speed < LOW_SPEED_END else WIDTH_FIT_START
+    fit_end = max(20.0, 2.0 * speed) if speed < LOW_SPEED_END else WIDTH_FIT_END
+    fit = (x >= fit_start) & (x <= fit_end)
     if x.shape != left.shape or np.count_nonzero(fit) < 3:
       raise ValueError("lane-line horizon does not match ModelConstants.X_IDXS")
-    valid_left = np.isfinite(left_prob) and left_prob >= RETAIN_LINE_PROB and np.all(np.isfinite(left[fit]))
-    valid_right = np.isfinite(right_prob) and right_prob >= RETAIN_LINE_PROB and np.all(np.isfinite(right[fit]))
     stds = np.asarray(output.get('lane_lines_stds', []))
     near_stds = stds[0, 1:3, 0, 0] if stds.shape == output['lane_lines'].shape else np.full(2, np.inf)
+    # StarPilot qualification: each painted line must have p >= .60 AND std <= .30 m.
+    # A high probability never excuses missing, negative, or very uncertain std.
+    valid_left = (np.isfinite(left_prob) and left_prob >= RETAIN_LINE_PROB and
+                  np.isfinite(near_stds[0]) and 0. <= near_stds[0] <= .30 and np.all(np.isfinite(left[fit])))
+    valid_right = (np.isfinite(right_prob) and right_prob >= RETAIN_LINE_PROB and
+                   np.isfinite(near_stds[1]) and 0. <= near_stds[1] <= .30 and np.all(np.isfinite(right[fit])))
     precise = np.isfinite(near_stds) & (near_stds >= 0.) & (near_stds <= WIDTH_LEARN_STD)
     position = np.asarray(output['plan'][0, :, Plan.POSITION], dtype=float)
     plan_stds = np.asarray(output.get('plan_stds', []))
@@ -367,10 +374,8 @@ class LanePolicy:
     self.width_travel += max(0., speed) * self.geometry_dt
     center, strong = None, False
     if valid_left and valid_right:
-      # Keep old strong-paint behavior for models without std output; the new
-      # >=0.60 lower admission requires BOTH fresh lines at <=0.30 m std.
       std_qualified = np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.) & (near_stds <= .30))
-      strong = min(left_prob, right_prob) >= ARM_LINE_PROB and (std_qualified or min(left_prob, right_prob) >= .92)
+      strong = min(left_prob, right_prob) >= ARM_LINE_PROB and std_qualified
       width, valid_width = lane_width(left, right, fit, retaining=self.active and strong and min(left_prob, right_prob) >= .92)
       trusted_width = (self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
                        self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE and

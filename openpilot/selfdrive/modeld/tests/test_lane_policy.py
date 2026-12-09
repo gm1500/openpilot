@@ -266,7 +266,11 @@ def test_narrow_estimate_requires_known_low_uncertainty_without_affecting_normal
     data['lane_lines_stds'][0, 2, 0, 0] = value
   policy = LanePolicy()
   step(policy, data, frames=40)
-  assert policy.active
+  if bad_std != 'uncertain':
+    # Missing or malformed std now blocks even normal-width 0.60 admission.
+    assert not policy.active
+    return
+  assert policy.active  # .1001 m is still qualified for normal-width paint
   data['lane_lines'] = perception(width=2.55)['lane_lines']
   assert step(policy, data, e2e_curvature=.0002) == .0002
   assert not policy.active
@@ -445,18 +449,14 @@ def test_repeated_frame_cannot_learn_width_or_arm_the_policy():
   assert not policy.active and policy.width_time <= DT
 
 
-def test_learned_width_preserves_active_margin_when_one_boundary_confidence_dips():
+def test_poc_bad_std_cannot_use_narrow_retention_even_with_learned_width():
   policy = LanePolicy()
   step(policy, perception(width=2.8), frames=100)
   data = perception(offset=-.15, width=2.69)
   data['lane_lines_prob'][0, 5] = .82
   data['lane_lines_stds'][0, 2, :, 0] = .32
-  step(policy, data, frames=20)
-  assert policy.active
-  assert policy.last_center_offset == pytest.approx(-.15)
-  assert policy.correction < 0.
-  assert policy.width_age == pytest.approx(1.)  # weaker paint cannot refresh the remembered width
-  assert policy.learned_width == pytest.approx(2.8)
+  assert step(policy, data, e2e_curvature=.0002) == .0002
+  assert not policy.active
 
 
 @pytest.mark.parametrize('untrusted', ['unlearned', 'different_width', 'uncertain_anchor', 'expired'])
@@ -516,7 +516,7 @@ def test_width_margin_bridge_requires_recent_precise_qualification(bad):
 
 # POC: E2E uncertainty weighted correction and short-path lead stopping.
 from openpilot.selfdrive.modeld.lane_policy import (
-  ARM_LINE_PROB, LOW_SPEED_MAX_CORRECTION, MAX_UNCERTAINTY_BOOST,
+  ARM_LINE_PROB, LOW_SPEED_MAX_CORRECTION,
   SHORT_MIN_HORIZON, correction_limit, lane_quality, path_uncertainty,
 )
 
