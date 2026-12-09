@@ -519,8 +519,8 @@ def test_width_margin_bridge_requires_recent_precise_qualification(bad):
 
 # POC: E2E uncertainty weighted correction and short-path lead stopping.
 from openpilot.selfdrive.modeld.lane_policy import (
-  ARM_LINE_PROB, LOW_SPEED_MAX_CORRECTION,
-  SHORT_MIN_HORIZON, correction_limit, lane_quality, path_uncertainty,
+  ARM_LINE_PROB, BASELINE_LINE_PROB, LOW_SPEED_MAX_CORRECTION,
+  SHORT_MIN_HORIZON, correction_limit, lane_correction_multiplier, lane_quality, path_uncertainty,
 )
 
 
@@ -586,3 +586,56 @@ def test_poc_qualification_color_follows_applied_assist():
   assert state.pathUncertainty >= 0
   policy.fill_state(state, True, False, False)
   assert not state.active and state.assistFraction == 0
+
+
+@pytest.mark.parametrize('prob,std', [
+  (.92, .05), (.95, .12), (.99, .20), (.99, .29),
+])
+def test_poc_original_qualified_lanes_never_lose_baseline_correction(prob, std):
+  data = perception(offset=.22, probability=prob, std=std)
+  assert lane_correction_multiplier(data, 0.) == pytest.approx(1.0)
+  # A positive normalized E2E uncertainty must not diminish the correction.
+  assert lane_correction_multiplier(data, 1.) >= 1.0
+
+
+@pytest.mark.parametrize('prob', [.60, .68, .80, .90, .919])
+def test_poc_newly_admitted_paint_does_not_exceed_original_authority(prob):
+  data = perception(offset=.25, probability=prob, std=.05)
+  baseline = lane_correction_multiplier(data, 0.)
+  uncertain = lane_correction_multiplier(data, 1.)
+  assert 0.25 <= baseline < 1.0
+  assert uncertain == pytest.approx(baseline)  # no aggressive boost for marginal paint
+
+
+def test_poc_boost_ramps_continuously_above_original_threshold():
+  data = perception(offset=.25, probability=BASELINE_LINE_PROB, std=.06)
+  assert lane_correction_multiplier(data, 1.) == pytest.approx(1.0)
+  data['lane_lines_prob'][0, [3, 5]] = .95
+  halfway = lane_correction_multiplier(data, 1.)
+  data['lane_lines_prob'][0, [3, 5]] = .98
+  full = lane_correction_multiplier(data, 1.)
+  assert 1.0 < halfway < full <= 1.75
+  assert lane_correction_multiplier(data, 0.) == pytest.approx(1.0)
+
+
+def test_poc_uncertain_lane_variance_blocks_extra_boost():
+  good = perception(offset=.25, probability=.99, std=.05)
+  weak = perception(offset=.25, probability=.99, std=.30)
+  assert lane_correction_multiplier(good, 1.) > 1.
+  assert lane_correction_multiplier(weak, 1.) == pytest.approx(1.0)
+  assert lane_correction_multiplier(weak, 0.) == pytest.approx(1.0)
+
+
+def test_poc_no_uncertainty_replicates_original_poc_target_for_strong_paint():
+  # E2E uncertainty is low; high probability paint keeps full original anchor
+  # correction, without modifying the existing steady-state bias integrator.
+  data = perception(offset=.20, probability=.99, std=.05)
+  data['plan_stds'][0, :, 1] = .02
+  policy = LanePolicy()
+  result = step(policy, data, frames=40, lateral_active=False)
+  assert policy.active
+  assert result > 0.
+  assert lane_correction_multiplier(data, 0.) == pytest.approx(1.0)
+  raw, _, _ = anchor_correction(data, data['lane_lines'][0, 1:3, :, 0].mean(axis=0),
+                                np.asarray(ModelConstants.X_IDXS), 20.)
+  assert 0. < result <= raw + 1e-6

@@ -16,6 +16,8 @@ DT = 1.0 / ModelConstants.MODEL_RUN_FREQ
 # measured low standard deviation and coherent current geometry.
 ARM_LINE_PROB = 0.60
 RETAIN_LINE_PROB = 0.60
+BASELINE_LINE_PROB = 0.92                # original batmobile two-line authority
+BOOST_LINE_PROB_FULL = 0.98             # reserve maximum boost for very reliable paint
 MIN_LANE_WIDTH = 2.6                         # m
 MAX_LANE_WIDTH = 5.2                         # m
 MIN_WIDTH_MARGIN = 0.10                     # m admission margin; upper bound also retained while active
@@ -159,6 +161,28 @@ def lane_quality(output: dict[str, np.ndarray]) -> float:
     probability = float(np.clip((min(probs) - ARM_LINE_PROB) / (0.92 - ARM_LINE_PROB), 0.0, 1.0))
     precision = float(np.clip((0.30 - max(std)) / 0.20, 0.0, 1.0))
     return probability * precision
+  except (KeyError, IndexError, TypeError, ValueError):
+    return 0.0
+
+
+def lane_correction_multiplier(output: dict[str, np.ndarray], uncertainty: float) -> float:
+  """Retain full original correction for original-qualified paint.
+
+  Lines newly admitted at p=0.60..0.92 get bounded reduced authority; do
+  not weaken paint that already met batmobile's >=0.92 admission rule.
+  Extra uncertainty boost is reserved for very strong paint (0.92..0.98)
+  and is never granted solely because E2E path variance is large.
+  """
+  try:
+    probability = min(inner_probs(output))
+    if not math.isfinite(probability) or probability < ARM_LINE_PROB:
+      return 0.0
+    baseline = 0.25 + 0.75 * float(np.clip(
+      (probability - ARM_LINE_PROB) / (BASELINE_LINE_PROB - ARM_LINE_PROB), 0.0, 1.0))
+    boost_readiness = float(np.clip(
+      (probability - BASELINE_LINE_PROB) / (BOOST_LINE_PROB_FULL - BASELINE_LINE_PROB), 0.0, 1.0))
+    boost = MAX_UNCERTAINTY_BOOST * float(np.clip(uncertainty, 0.0, 1.0)) * boost_readiness * lane_quality(output)
+    return float(baseline + boost)
   except (KeyError, IndexError, TypeError, ValueError):
     return 0.0
 
@@ -627,10 +651,10 @@ class LanePolicy:
       self.assist_limit = correction_limit(v_ego)
       self.last_lane_quality = lane_quality(model_output)
       self.last_path_std, uncertainty = path_uncertainty(model_output, lookahead)
-      # Higher uncertainty gives strong, internally consistent paint more say.
-      # Even 0.60-probability paint cannot receive full steering authority.
-      reliability = 0.25 + 0.75 * self.last_lane_quality
-      correction *= reliability * (1.0 + MAX_UNCERTAINTY_BOOST * uncertainty * self.last_lane_quality)
+      # Preserve 100% of batmobile's original correction for p>=0.92 even
+      # when E2E uncertainty is low. Lower p is newly admitted, not old tune.
+      # Apply a *positive-only* boost when E2E is uncertain AND paint strong.
+      correction *= lane_correction_multiplier(model_output, uncertainty)
       correction = float(np.clip(correction, -self.assist_limit, self.assist_limit))
       offset, heading = near_geometry(center, x)
       self._track_turn(e2e_curvature)
