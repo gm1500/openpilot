@@ -99,7 +99,7 @@ def test_one_line_width_memory_expires_by_time_or_distance(speed, frames):
 def test_brief_confidence_gaps_use_current_geometry_but_cannot_extend_themselves():
   policy, data = LanePolicy(), perception()
   step(policy, data, frames=100)
-  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .6
+  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .58
   step(policy, data, frames=4)
   assert policy.active
   step(policy, data, frames=4)
@@ -310,16 +310,14 @@ def test_width_divergence_rejects_a_merge_shape():
   assert not policy.active
 
 
-def test_retention_confidence_is_lower_than_fresh_admission():
-  data = perception(probability=.8)
+def test_poc_moderate_paint_probability_qualifies_but_unqualified_falls_back():
+  data = perception(probability=.8, std=.08)
   policy = LanePolicy()
-  assert step(policy, data, frames=40) == 0.
-  data['lane_lines_prob'][0, [3, 5]] = .99
-  step(policy, data, frames=20)
+  assert step(policy, data, frames=40) != 0.
   assert policy.active
-  data['lane_lines_prob'][0, [3, 5]] = .8
-  assert step(policy, data) != 0.
-  assert policy.active
+  data['lane_lines_prob'][0, [3, 5]] = .55
+  assert step(policy, data) == 0.
+  assert not policy.active
 
 
 @pytest.mark.parametrize('override', ['blinkers_active', 'lane_change_active', 'lane_change_intent', 'disabled'])
@@ -419,9 +417,11 @@ def test_arming_interpolates_a_short_probability_dip_without_earning_extra_confi
   policy, data = LanePolicy(), perception()
   step(policy, data, frames=14)
   data['lane_lines_prob'][0, 3] = .90
+  data['lane_lines_stds'][0, 1, 0, 0] = .32  # p>.60 but failing new std qualification
   step(policy, data, frames=3)
   assert not policy.active and policy.blending
   data['lane_lines_prob'][0, 3] = .99
+  data['lane_lines_stds'][0, 1, 0, 0] = .05
   step(policy, data)
   assert policy.active
 

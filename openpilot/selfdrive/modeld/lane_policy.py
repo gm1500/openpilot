@@ -140,6 +140,8 @@ def blend_path(center: np.ndarray, e2e: np.ndarray, x: np.ndarray) -> tuple[np.n
 def correction_limit(speed: float) -> float:
   """Allow stronger slow-speed lateral corrections, still bounded by 0.25 m/s²."""
   ramp = float(np.clip((LOW_SPEED_END - speed) / 8.0, 0.0, 1.0))
+  if speed >= LOW_SPEED_END:
+    return MAX_CORRECTION  # do not silently weaken batmobile highway centering
   return float(min(MAX_CORRECTION + (LOW_SPEED_MAX_CORRECTION - MAX_CORRECTION) * ramp,
                    .25 / max(speed * speed, 1.0)))
 
@@ -369,7 +371,7 @@ class LanePolicy:
       # >=0.60 lower admission requires BOTH fresh lines at <=0.30 m std.
       std_qualified = np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.) & (near_stds <= .30))
       strong = min(left_prob, right_prob) >= ARM_LINE_PROB and (std_qualified or min(left_prob, right_prob) >= .92)
-      width, valid_width = lane_width(left, right, fit, retaining=self.active and strong)
+      width, valid_width = lane_width(left, right, fit, retaining=self.active and strong and min(left_prob, right_prob) >= .92)
       trusted_width = (self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
                        self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE and
                        abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE)
@@ -578,6 +580,8 @@ class LanePolicy:
     try:
       if not all(math.isfinite(value) for value in (v_ego, e2e_curvature)):
         raise ValueError("non-finite speed or E2E curvature")
+      if v_ego < 2.8:  # Sierra EPS cannot steer effectively below ~10 km/h
+        return self._fallback(e2e_curvature, "stock-e2e fallback: below low-speed steering threshold")
       if frame_time is not None:
         if not math.isfinite(frame_time):
           raise ValueError("invalid lane frame time")
@@ -641,6 +645,7 @@ class LanePolicy:
       releasing = abs(correction) < abs(self.correction) or correction * self.correction < 0.0
       step = RELEASE_STEP if releasing else ENGAGE_STEP
       self.correction += float(np.clip(correction - self.correction, -step, step))
+      self.correction = float(np.clip(self.correction, -self.assist_limit, self.assist_limit))
       self.assist_fraction = float(np.clip(abs(self.correction) / max(self.assist_limit, 1e-9), 0.0, 1.0))
       self._record(lookahead, error, e2e_curvature, offset, rate, geometric_rate, ready)
       self.error_logged = False

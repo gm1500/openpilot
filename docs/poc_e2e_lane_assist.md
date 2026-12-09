@@ -14,3 +14,5 @@ Based on batmobile 056bd132547d92e9dff6a28a29374f0240c3808d. Not merged to batmo
 ## Verification plan
 
 Run modeld lane policy tests, style tests, synthetic short lead stopped path cases, and actual GM rlog replay before any road-use decision. F4/F5 include mostly highway speed and do NOT validate the low-speed threshold; request current slow urban/lead segments before authorizing road steering trials. Telemetry fields in modelV2.lanePolicy: assistFraction and pathUncertainty.
+
+Highway limit always remains 0.00045 1/m; only speeds <16 m/s use the additional low-speed authority. The 0.60/0.30 qualification does not relax narrow-width retention or single-line tracking. The POC does not add steering below 2.8 m/s.
