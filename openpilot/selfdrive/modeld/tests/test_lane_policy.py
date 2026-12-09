@@ -99,7 +99,7 @@ def test_one_line_width_memory_expires_by_time_or_distance(speed, frames):
 def test_brief_confidence_gaps_use_current_geometry_but_cannot_extend_themselves():
   policy, data = LanePolicy(), perception()
   step(policy, data, frames=100)
-  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .6
+  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .58
   step(policy, data, frames=4)
   assert policy.active
   step(policy, data, frames=4)
@@ -266,7 +266,11 @@ def test_narrow_estimate_requires_known_low_uncertainty_without_affecting_normal
     data['lane_lines_stds'][0, 2, 0, 0] = value
   policy = LanePolicy()
   step(policy, data, frames=40)
-  assert policy.active
+  if bad_std != 'uncertain':
+    # Missing or malformed std now blocks even normal-width 0.60 admission.
+    assert not policy.active
+    return
+  assert policy.active  # .1001 m is still qualified for normal-width paint
   data['lane_lines'] = perception(width=2.55)['lane_lines']
   assert step(policy, data, e2e_curvature=.0002) == .0002
   assert not policy.active
@@ -310,16 +314,14 @@ def test_width_divergence_rejects_a_merge_shape():
   assert not policy.active
 
 
-def test_retention_confidence_is_lower_than_fresh_admission():
-  data = perception(probability=.8)
+def test_poc_moderate_paint_probability_qualifies_but_unqualified_falls_back():
+  data = perception(probability=.8, std=.08)
   policy = LanePolicy()
-  assert step(policy, data, frames=40) == 0.
-  data['lane_lines_prob'][0, [3, 5]] = .99
-  step(policy, data, frames=20)
+  assert step(policy, data, frames=40) != 0.
   assert policy.active
-  data['lane_lines_prob'][0, [3, 5]] = .8
-  assert step(policy, data) != 0.
-  assert policy.active
+  data['lane_lines_prob'][0, [3, 5]] = .55
+  assert step(policy, data) == 0.
+  assert not policy.active
 
 
 @pytest.mark.parametrize('override', ['blinkers_active', 'lane_change_active', 'lane_change_intent', 'disabled'])
@@ -415,13 +417,18 @@ def test_default_and_explicit_enable(value, expected):
   assert is_enabled(value) is expected
 
 
-def test_arming_interpolates_a_short_probability_dip_without_earning_extra_confidence():
+def test_poc_bad_std_resets_incomplete_admission_without_borrowing_old_frames():
   policy, data = LanePolicy(), perception()
   step(policy, data, frames=14)
-  data['lane_lines_prob'][0, 3] = .90
-  step(policy, data, frames=3)
   assert not policy.active and policy.blending
+  data['lane_lines_prob'][0, 3] = .90
+  data['lane_lines_stds'][0, 1, 0, 0] = .32
+  step(policy, data, frames=3)
+  assert not policy.active and not policy.blending
   data['lane_lines_prob'][0, 3] = .99
+  data['lane_lines_stds'][0, 1, 0, 0] = .05
+  step(policy, data, frames=round(ARM_TIME / DT) - 1)
+  assert not policy.active
   step(policy, data)
   assert policy.active
 
@@ -445,18 +452,14 @@ def test_repeated_frame_cannot_learn_width_or_arm_the_policy():
   assert not policy.active and policy.width_time <= DT
 
 
-def test_learned_width_preserves_active_margin_when_one_boundary_confidence_dips():
+def test_poc_bad_std_cannot_use_narrow_retention_even_with_learned_width():
   policy = LanePolicy()
   step(policy, perception(width=2.8), frames=100)
   data = perception(offset=-.15, width=2.69)
   data['lane_lines_prob'][0, 5] = .82
   data['lane_lines_stds'][0, 2, :, 0] = .32
-  step(policy, data, frames=20)
-  assert policy.active
-  assert policy.last_center_offset == pytest.approx(-.15)
-  assert policy.correction < 0.
-  assert policy.width_age == pytest.approx(1.)  # weaker paint cannot refresh the remembered width
-  assert policy.learned_width == pytest.approx(2.8)
+  assert step(policy, data, e2e_curvature=.0002) == .0002
+  assert not policy.active
 
 
 @pytest.mark.parametrize('untrusted', ['unlearned', 'different_width', 'uncertain_anchor', 'expired'])
@@ -512,3 +515,172 @@ def test_width_margin_bridge_requires_recent_precise_qualification(bad):
   step(policy, data, frames=8 if bad == 'long_gap' else 1)
   assert not policy.active and not policy.blending
   assert policy.learned_width is None
+
+
+# POC: E2E uncertainty weighted correction and short-path lead stopping.
+from openpilot.selfdrive.modeld.lane_policy import (
+  ARM_LINE_PROB, BASELINE_LINE_PROB, LOW_SPEED_MAX_CORRECTION,
+  SHORT_MIN_HORIZON, correction_limit, lane_assist_visual_weight, lane_correction_multiplier, lane_quality, path_uncertainty,
+)
+
+
+def test_poc_low_confidence_paint_qualifies_only_with_good_std():
+  assert ARM_LINE_PROB == .60
+  data = perception(offset=.25, probability=.68, std=.08)
+  policy = LanePolicy()
+  assert step(policy, data, frames=round(ARM_TIME / DT) + 2) > 0
+  assert policy.active
+
+  noisy = perception(offset=.25, probability=.68, std=.34)
+  policy = LanePolicy()
+  assert step(policy, noisy, frames=round(ARM_TIME / DT) + 3) == 0
+  assert not policy.active
+
+
+def test_poc_uncertainty_rises_with_normalized_path_std():
+  data = perception(offset=.3)
+  data['plan_stds'][0, :, 1] = .02
+  std, low = path_uncertainty(data, 40.)
+  assert std == pytest.approx(.02) and low == 0
+  data['plan_stds'][0, :, 1] = .3
+  std, high = path_uncertainty(data, 40.)
+  assert std == pytest.approx(.3) and high == 1
+  assert 0 <= lane_quality(data) <= 1
+
+
+def test_poc_uncertainty_increases_applied_correction_not_caps():
+  confident = perception(offset=.22)
+  uncertain = copy.deepcopy(confident)
+  confident['plan_stds'][0, :, 1] = .03
+  uncertain['plan_stds'][0, :, 1] = .25
+  a, b = LanePolicy(), LanePolicy()
+  for _ in range(35):
+    a_out, b_out = step(a, confident), step(b, uncertain)
+  assert 0 < a_out < b_out <= MAX_CORRECTION
+  assert 0 < a.assist_fraction < b.assist_fraction <= 1
+
+
+def test_poc_short_stopping_path_keeps_low_speed_lane_correction():
+  data = perception(offset=.25, horizon=11.)
+  normal, error, horizon = anchor_correction(data, data['lane_lines'][0, 1:3, :, 0].mean(axis=0),
+                                              np.asarray(ModelConstants.X_IDXS), 5.0)
+  assert horizon >= SHORT_MIN_HORIZON
+  assert normal > 0 and error > 0
+  assert normal <= correction_limit(5.0) <= LOW_SPEED_MAX_CORRECTION
+
+
+def test_poc_too_short_path_does_not_extrapolate_to_recenter():
+  data = perception(offset=.25, horizon=4.)
+  policy = LanePolicy()
+  assert step(policy, data, frames=40, v_ego=5.) == 0
+  assert not policy.active
+
+
+def test_poc_qualification_color_follows_applied_assist():
+  policy, data = LanePolicy(), perception(offset=.3)
+  step(policy, data, frames=40, lateral_active=True)
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.active
+  assert 0 < state.assistFraction <= 1
+  assert state.pathUncertainty >= 0
+  policy.fill_state(state, True, False, False)
+  assert not state.active and state.assistFraction == 0
+
+
+@pytest.mark.parametrize('prob,std', [
+  (.92, .05), (.95, .12), (.99, .20), (.99, .29),
+])
+def test_poc_original_qualified_lanes_never_lose_baseline_correction(prob, std):
+  data = perception(offset=.22, probability=prob, std=std)
+  assert lane_correction_multiplier(data, 0.) == pytest.approx(1.0)
+  # A positive normalized E2E uncertainty must not diminish the correction.
+  assert lane_correction_multiplier(data, 1.) >= 1.0
+
+
+@pytest.mark.parametrize('prob', [.60, .68, .80, .90, .919])
+def test_poc_newly_admitted_paint_does_not_exceed_original_authority(prob):
+  data = perception(offset=.25, probability=prob, std=.05)
+  baseline = lane_correction_multiplier(data, 0.)
+  uncertain = lane_correction_multiplier(data, 1.)
+  assert 0.25 <= baseline < 1.0
+  assert uncertain == pytest.approx(baseline)  # no aggressive boost for marginal paint
+
+
+def test_poc_boost_ramps_continuously_above_original_threshold():
+  data = perception(offset=.25, probability=BASELINE_LINE_PROB, std=.06)
+  assert lane_correction_multiplier(data, 1.) == pytest.approx(1.0)
+  data['lane_lines_prob'][0, [3, 5]] = .95
+  halfway = lane_correction_multiplier(data, 1.)
+  data['lane_lines_prob'][0, [3, 5]] = .98
+  full = lane_correction_multiplier(data, 1.)
+  assert 1.0 < halfway < full <= 1.75
+  assert lane_correction_multiplier(data, 0.) == pytest.approx(1.0)
+
+
+def test_poc_uncertain_lane_variance_blocks_extra_boost():
+  good = perception(offset=.25, probability=.99, std=.05)
+  weak = perception(offset=.25, probability=.99, std=.30)
+  assert lane_correction_multiplier(good, 1.) > 1.
+  assert lane_correction_multiplier(weak, 1.) == pytest.approx(1.0)
+  assert lane_correction_multiplier(weak, 0.) == pytest.approx(1.0)
+
+
+def test_poc_no_uncertainty_replicates_original_poc_target_for_strong_paint():
+  # E2E uncertainty is low; high probability paint keeps full original anchor
+  # correction, without modifying the existing steady-state bias integrator.
+  data = perception(offset=.20, probability=.99, std=.05)
+  data['plan_stds'][0, :, 1] = .02
+  policy = LanePolicy()
+  result = step(policy, data, frames=40, lateral_active=False)
+  assert policy.active
+  assert result > 0.
+  assert lane_correction_multiplier(data, 0.) == pytest.approx(1.0)
+  raw, _, _ = anchor_correction(data, data['lane_lines'][0, 1:3, :, 0].mean(axis=0),
+                                np.asarray(ModelConstants.X_IDXS), 20.)
+  assert 0. < result <= raw + 1e-6
+
+
+def test_poc_visual_weight_is_high_when_model_already_centered():
+  data = perception(offset=0.0, probability=.99, std=.05)
+  data['plan_stds'][0, :, 1] = .02
+  policy = LanePolicy()
+  step(policy, data, frames=60, lateral_active=True)
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.active
+  assert abs(policy.correction) < 1e-9
+  assert state.assistFraction == pytest.approx(0.0, abs=1e-9)
+  assert state.assistWeight > .85
+
+
+@pytest.mark.parametrize('prob,std,low,high', [
+  (.99, .05, .87, .89),
+  (.68, .05, .38, .39),
+  (.99, .28, .39, .42),
+])
+def test_poc_visual_authority_uses_probability_and_precision(prob, std, low, high):
+  data = perception(probability=prob, std=std)
+  m = lane_correction_multiplier(data, 0.)
+  w = lane_assist_visual_weight(data, m)
+  assert low <= w <= high
+
+
+def test_poc_extra_uncertainty_strengthens_display_without_steering_changes():
+  data = perception(offset=.3, probability=.99, std=.05)
+  normal = lane_assist_visual_weight(data, lane_correction_multiplier(data, 0.))
+  strong = lane_assist_visual_weight(data, lane_correction_multiplier(data, 1.))
+  assert normal == pytest.approx(.88)
+  assert strong == pytest.approx(1.)
+  assert strong > normal
+
+
+def test_poc_visual_display_resets_when_lateral_inactive():
+  data = perception(offset=.25, probability=.99, std=.05)
+  policy = LanePolicy()
+  step(policy, data, frames=60, lateral_active=True)
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.assistWeight > .85
+  policy.fill_state(state, True, False, False)
+  assert not state.active and state.assistWeight == 0.0
