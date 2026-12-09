@@ -417,15 +417,18 @@ def test_default_and_explicit_enable(value, expected):
   assert is_enabled(value) is expected
 
 
-def test_arming_interpolates_a_short_probability_dip_without_earning_extra_confidence():
+def test_poc_bad_std_resets_incomplete_admission_without_borrowing_old_frames():
   policy, data = LanePolicy(), perception()
   step(policy, data, frames=14)
-  data['lane_lines_prob'][0, 3] = .90
-  data['lane_lines_stds'][0, 1, 0, 0] = .32  # p>.60 but failing new std qualification
-  step(policy, data, frames=3)
   assert not policy.active and policy.blending
+  data['lane_lines_prob'][0, 3] = .90
+  data['lane_lines_stds'][0, 1, 0, 0] = .32
+  step(policy, data, frames=3)
+  assert not policy.active and not policy.blending
   data['lane_lines_prob'][0, 3] = .99
   data['lane_lines_stds'][0, 1, 0, 0] = .05
+  step(policy, data, frames=round(ARM_TIME / DT) - 1)
+  assert not policy.active
   step(policy, data)
   assert policy.active
 
