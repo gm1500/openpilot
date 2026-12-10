@@ -23,7 +23,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.grade_control import GradeControl
-from openpilot.selfdrive.controls.lib.grade_longcontrol import GradeLongControl
+from openpilot.selfdrive.controls.lib.sierra_longcontrol import SierraLongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
 
@@ -62,7 +62,7 @@ class Controls:
     self.pose_calibrator = PoseCalibrator()
     self.calibrated_pose: Pose | None = None
 
-    self.LoC = GradeLongControl(self.CP) if self.grade_supported else LongControl(self.CP)
+    self.LoC = SierraLongControl(self.CP) if self.grade_supported else LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -146,9 +146,9 @@ class Controls:
                                             grade_enabled=grade_allowed, grade_valid=self.grade_estimate.valid,
                                             grade_accel=self.grade_estimate.accel, grade_epoch=self.grade_estimate.epoch,
                                             grade_retain_on_loss=self.grade_estimate.retain_on_loss))
-      if self.grade_enabled:
-        # Authorize the state which produced this command, including transitions.
-        actuators.longControlState = self.LoC.long_control_state
+      # Authorize the state which produced this command, including transitions,
+      # whether or not the independent grade-compensation feature is enabled.
+      actuators.longControlState = self.LoC.long_control_state
       CC.gradeCompensation.accel = float(self.LoC.grade_accel)
       CC.gradeCompensation.valid = grade_allowed and CC.longActive and self.LoC.long_control_state == car.CarControl.Actuators.LongControlState.pid
     else:
