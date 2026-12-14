@@ -11,9 +11,10 @@ class GradeCommand:
 class GradeCompensation:
   """Compensate changes in gravity load, with an explicit per-epoch reference.
 
-  The observation includes an unknown constant sensor/body offset. Capturing it
-  at acquisition makes the initial correction zero: existing baseline and hill
-  load in the integral are preserved. The reference never follows later hills.
+  By default the observation's unknown sensor/body offset is captured at
+  acquisition, making the initial correction zero. An offline-calibrated caller
+  may instead supply a fixed reference. Neither reference follows later hills.
+  Both modes retain the same qualification, slew and integral handoff rules.
   """
   MIN_SPEED = 25.0
   MAX_ACCEL = 0.5
@@ -21,8 +22,11 @@ class GradeCompensation:
   SLEW_RATE = 0.1
   BLEND_TIME = 5.0
 
-  def __init__(self, dt: float):
+  def __init__(self, dt: float, reference_accel: float | None = None):
+    if reference_accel is not None and not math.isfinite(reference_accel):
+      raise ValueError("fixed grade reference must be finite")
     self.dt = dt
+    self.reference_accel = reference_accel
     self.reset()
 
   def reset(self):
@@ -96,7 +100,7 @@ class GradeCompensation:
         available = False
         retain_on_loss = False
     if available and self.reference is None:
-      self.reference = accel
+      self.reference = accel if self.reference_accel is None else self.reference_accel
       self.estimate = 0.0
       self.weight = 0.0
     if available:
@@ -120,3 +124,4 @@ class GradeCompensation:
       # Bound the net force change, including rejection after a partial handoff.
       transfer = max(change - budget, min(transfer, change + budget))
     return self._command(self.applied + change, transfer)
+
