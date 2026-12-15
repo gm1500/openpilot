@@ -900,6 +900,14 @@ struct ControlsState @0x97ff69c53601abf1 {
     enabled @7 :Bool;
     appliedAccel @8 :Float32;
     integralTransfer @9 :Float32;
+
+    # Sierra shadow learner. Distinct from the active reference and applied command.
+    learnedReference @10 :Float32; # m/s^2, only meaningful when learnedValid
+    learnedValid @11 :Bool;
+    learnedBlocks @12 :UInt32; # accepted five-second blocks this drive
+    learnedFromPrior @13 :Bool; # still using some of the previous drive's reference
+    learnedBlockAccel @14 :Float32; # latest accepted block, m/s^2
+    learnedStorageError @15 :Bool; # failure to queue a checkpoint, no disk acknowledgement
   }
 
   longitudinalPlanMonoTime @28 :UInt64;

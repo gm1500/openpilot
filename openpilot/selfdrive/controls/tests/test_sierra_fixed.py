@@ -44,10 +44,11 @@ class TestSierraFixed(unittest.TestCase):
         with self.subTest(kph=kph, enabled=enabled, valid=valid):
           self.fixed = SierraFixedLongControl(self.cp)
           self.cs.vEgo = kph / 3.6
+          # Use the serialized Float32 reading for an exactly zero tracking error.
           self.cs.aEgo = 0.7
-          self.step(0.7, enabled=enabled, valid=valid)
+          self.step(self.cs.aEgo, enabled=enabled, valid=valid)
           self.cs.aEgo = 0.4
-          out = self.step(0.4, enabled=enabled, valid=valid)
+          out = self.step(self.cs.aEgo, enabled=enabled, valid=valid)
           self.assertEqual(self.fixed.long_control_state, LongCtrlState.pid)
           self.assertAlmostEqual(self.fixed.pid.target_release, 0.16)
           self.assertAlmostEqual(out, 0.24)
@@ -98,10 +99,10 @@ class TestSierraFixed(unittest.TestCase):
 
   def test_release_uses_original_error_not_reduced_feedforward(self):
     self.cs.aEgo = 0.7
-    self.step(0.7)
+    self.step(self.cs.aEgo)
     self.fixed.pid.i = 0.1
     self.cs.aEgo = 0.4
-    out = self.step(0.4)
+    out = self.step(self.cs.aEgo)
     self.assertAlmostEqual(out, 0.34)
     self.assertEqual(self.fixed.pid.i, 0.1)
     self.assertAlmostEqual(self.fixed.pid.f, 0.24)

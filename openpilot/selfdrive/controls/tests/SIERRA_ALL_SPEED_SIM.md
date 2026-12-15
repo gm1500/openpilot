@@ -1,8 +1,52 @@
-# Sierra all-speed offline candidate
+# Sierra grade reference experiment
 
-This branch contains an offline candidate, not a validated road tune.
-`controlsd` still selects the existing `SierraLongControl`. There is no planner,
-GM allocator, vehicle metric, deployment or production branch change.
+## Active test branch
+
+For the Silverado/Sierra fingerprint with openpilot longitudinal control and
+`SierraGradeCompensation` enabled, `controlsd` runs a persistent shadow learner.
+The existing `SierraLongControl` and GM allocator continue to use their original
+highway grade qualification and reference. The learner only writes diagnostics
+and the `SierraGradeLearner` parameter. All-speed application is an offline
+experiment. The planner, live grade gates, gains, and actuator mapping are unchanged.
+
+Learning uses wheel speed at or above 25 m/s (90 km/h). Every accepted five-second
+window needs active PID, valid calibrated inertial measurements, fresh positive
+unsaturated torque commands, zero friction brake, and no pedal, ESP or AEB
+intervention. Lateral acceleration is limited to 0.8 m/s², the speed range to
+2 km/h, and the absolute mean acceleration to 0.1 m/s². No GPS or speed error
+enters the estimate.
+
+Each block averages the filtered specific-force residual minus the acceleration
+implied by commanded wheel torque after rolling and aero losses. It then adds
+wheel speed change divided by elapsed time. This estimates a combined load
+offset in m/s² that can include drivetrain and model error. It does not establish
+an absolute road angle or a mounting calibration error.
+
+A cold start needs twelve accepted windows. A matching saved reference is available
+at any speed after calibration is verified. Its weight falls linearly from one
+to zero over the first twelve accepted windows. The live estimate continues to
+use the latest twelve. After qualification, each accepted window queues a
+checkpoint of the whole-drive median. A city drive or a short drive with fewer
+than twelve windows leaves the checkpoint intact. The stored profile must match.
+Recalibration or a mount rotation change over 0.01 rad on any axis invalidates it.
+The filter state, grade commands and PID state are never restored.
+
+Read `controlsState.gradeCompensation.learnedReference` only when `learnedValid`
+is true. `learnedFromPrior` indicates a remaining contribution from the saved
+reference. `learnedBlocks` counts accepted windows in this process and
+`learnedBlockAccel` records the latest one. `learnedStorageError` indicates
+a failed queue operation. Disk completion is asynchronous. The existing
+`referenceAccel` and `appliedAccel` fields report the active controller.
+
+Rebuild the Params library and cereal bindings together. Run the learner tests
+with `python -m unittest openpilot.selfdrive.controls.tests.test_sierra_grade_learner`.
+Use a separate application experiment when comparing all-speed behavior. The
+learner's 90 km/h minimum remains independent of those simulated application gates.
+
+## Earlier fixed feedforward study
+
+The following results concern the separate fixed candidate. They predate
+the persistent observer and do not evaluate it.
 
 `SierraFixedLongControl` now applies its fixed target-release feedforward at
 every valid PID speed, including when grade is disabled or unavailable. It uses
@@ -19,7 +63,7 @@ calibration, not a measured mounting angle or a validated city grade estimate.
 `GradeCompensation` accepts an optional fixed reference; its default acquisition
 behavior is unchanged for production callers.
 
-## Validation and disposition
+### Validation and disposition
 
 50 controller/grade tests pass, including 0–140 km/h core activity, no-grade
 operation, original Ki, anti-windup, stopping, fault recovery and the existing

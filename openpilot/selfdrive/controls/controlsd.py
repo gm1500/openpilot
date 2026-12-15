@@ -7,13 +7,14 @@ from openpilot.cereal import log
 from opendbc.car.structs import car
 import openpilot.cereal.messaging as messaging
 from openpilot.common.constants import CV
-from openpilot.common.params import Params
+from openpilot.common.params import Params, UnknownKeyName
 from openpilot.common.realtime import config_realtime_process, DT_CTRL, Priority, Ratekeeper
 from openpilot.common.swaglog import cloudlog
 
 from opendbc.car.car_helpers import interfaces
 from opendbc.car.vehicle_model import VehicleModel
-from opendbc.car.gm.values import CAR as GM_CAR
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY
+from opendbc.car.gm.values import CAR as GM_CAR, CarControllerParams as GMControllerParams
 from openpilot.selfdrive.car.lateral_only import lateral_only_speed_available
 from openpilot.selfdrive.controls.lib.drive_helpers import clip_curvature
 from openpilot.selfdrive.controls.lib.latcontrol import LatControl
@@ -23,6 +24,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.grade_control import GradeControl
+from openpilot.selfdrive.controls.lib.sierra_grade_learner import SierraGradeLearner
 from openpilot.selfdrive.controls.lib.sierra_longcontrol import SierraLongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
@@ -45,6 +47,18 @@ class Controls:
     self.grade_supported = self.CP.carFingerprint == GM_CAR.CHEVROLET_SILVERADO and self.CP.openpilotLongitudinalControl
     # Read once per controlsd start; no live parameter changes during engagement.
     self.grade_enabled = self.grade_supported and self.params.get_bool("SierraGradeCompensation")
+    self.grade_learner = None
+    if self.grade_enabled:
+      specs = GM_CAR.CHEVROLET_SILVERADO.config.specs
+      gm = GMControllerParams(self.CP)
+      if specs.mass is not None and specs.wheelRadius is not None:
+        try:
+          # Mirror GM's Sierra torque map, including the 136 kg load allowance.
+          self.grade_learner = SierraGradeLearner(self.params, mass=specs.mass + 136., radius=specs.wheelRadius,
+                                                  drag_factor=gm.DRAG_FORCE_FACTOR, max_torque=gm.MAX_TORQUE,
+                                                  rolling_accel=gm.ROLLING_RESISTANCE_COEFFICIENT * ACCELERATION_DUE_TO_GRAVITY)
+        except (UnknownKeyName, RuntimeError, OSError, RecursionError):
+          cloudlog.exception("Sierra grade learner storage unavailable")
     self.grade_control = GradeControl()
     self.grade_estimate = None
     grade_services = ['accelerometer'] if self.grade_supported else []
@@ -154,6 +168,11 @@ class Controls:
     else:
       actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits))
 
+    # Observe only. Neither the actuator request nor the PID reads the learned reference.
+    if self.grade_learner is not None:
+      self.grade_learner.observe(self.sm, now, self.pose_calibrator.calib_valid, self.grade_estimate,
+                                 CC.gradeCompensation.valid, self.curvature)
+
     # Steering PID loop and lateral MPC
     # Reset desired curvature to current to avoid violating the limits on engage
     if self.sm.valid['lateralManeuverPlan']:
@@ -250,6 +269,8 @@ class Controls:
       cs.gradeCompensation.enabled = self.grade_enabled
       cs.gradeCompensation.appliedAccel = float(self.LoC.grade_accel)
       cs.gradeCompensation.integralTransfer = float(self.LoC.grade_integral_transfer)
+      if self.grade_learner is not None:
+        self.grade_learner.publish(cs.gradeCompensation)
 
     # trigger the car's stock driver monitoring escalation
     CC.driverMonitoringEscalation = cs.forceDecel

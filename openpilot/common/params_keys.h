@@ -7,6 +7,7 @@
 
 inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"SierraGradeCompensation", {PERSISTENT, BOOL, "1"}},
+    {"SierraGradeLearner", {PERSISTENT | DONT_LOG, JSON}},
     {"SentryEnabled", {PERSISTENT, BOOL, "1"}},
     {"SentrySkipOnWifi", {PERSISTENT, BOOL, "1"}},
     {"SentryLivestreamOverride", {PERSISTENT, BOOL, "0"}},
