@@ -99,7 +99,7 @@ def test_one_line_width_memory_expires_by_time_or_distance(speed, frames):
 def test_brief_confidence_gaps_use_current_geometry_but_cannot_extend_themselves():
   policy, data = LanePolicy(), perception()
   step(policy, data, frames=100)
-  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .6
+  data['lane_lines_prob'][0, 3] = data['lane_lines_prob'][0, 5] = .599
   step(policy, data, frames=4)
   assert policy.active
   step(policy, data, frames=4)
@@ -310,8 +310,93 @@ def test_width_divergence_rejects_a_merge_shape():
   assert not policy.active
 
 
-def test_retention_confidence_is_lower_than_fresh_admission():
-  data = perception(probability=.8)
+@pytest.mark.parametrize('left,right', [(.60, .60), (.60, .99), (.99, .60), (.70, .70), (.80, .80), (.90, .99)])
+def test_precise_paired_paint_can_arm_without_enabling_strong_feedback(left, right):
+  policy, data = LanePolicy(), perception()
+  data['lane_lines_prob'][0, [3, 5]] = left, right
+  assert step(policy, data, frames=round(ARM_TIME / DT) - 1, lateral_active=True) == 0.
+  assert policy.blending and not policy.active
+  assert 0. < step(policy, data, lateral_active=True) <= ENGAGE_STEP
+  assert policy.active and not policy.blending
+  step(policy, data, frames=100, lateral_active=True)
+  assert policy.active and policy.gap_time == 0.
+  assert policy.bias == 0. and policy.motion_time is None
+  if min(left, right) < .90:
+    assert policy.learned_width is None and policy.width_time == 0.
+  state = SimpleNamespace()
+  policy.fill_state(state, True, True, False)
+  assert state.active and state.leftSource == state.rightSource == 'painted'
+
+
+@pytest.mark.parametrize('side', [3, 5])
+def test_each_line_must_qualify_and_below_threshold_cannot_carry_without_width(side):
+  policy, data = LanePolicy(), perception()
+  data['lane_lines_prob'][0, side] = np.nextafter(.60, 0.)
+  assert step(policy, data, frames=40) == 0.
+  assert not policy.active and not policy.blending
+  data['lane_lines_prob'][0, side] = .60
+  step(policy, data, frames=20)
+  assert policy.active
+  data['lane_lines_prob'][0, side] = .599
+  assert step(policy, data, e2e_curvature=.0002) == .0002
+  assert not policy.active
+
+
+@pytest.mark.parametrize('bad', ['uncertain', 'missing_std', 'nonfinite', 'diverging', 'narrow', 'stale', 'lane_change', 'blinker',
+                                 'path_unavailable', 'path_outlier', 'override'])
+def test_reduced_threshold_still_requires_reliable_current_pair(bad):
+  policy, data = LanePolicy(), perception(probability=.60)
+  step(policy, data, frames=round(ARM_TIME / DT) - 1)
+  options = {}
+  if bad == 'uncertain':
+    data['lane_lines_stds'][0, 1, 0, 0] = .201
+  elif bad == 'missing_std':
+    del data['lane_lines_stds']
+  elif bad == 'nonfinite':
+    data['lane_lines'][0, 2, 10, 0] = np.nan
+  elif bad == 'diverging':
+    data['lane_lines'][0, 2, :, 0] += .01 * np.asarray(ModelConstants.X_IDXS)
+  elif bad == 'narrow':
+    data = perception(width=2.65, probability=.60)
+  elif bad == 'stale':
+    policy.geometry_time = 1.
+    options['frame_time'] = 1.3
+  elif bad == 'lane_change':
+    options['lane_change_active'] = True
+  elif bad == 'blinker':
+    options['blinkers_active'] = True
+  elif bad == 'path_unavailable':
+    data['plan_stds'][0, :, 1] = .51
+  elif bad == 'path_outlier':
+    data['plan'][0, :, 1] += .04 * data['plan'][0, :, 0]
+  elif bad == 'override':
+    options['steering_pressed'] = True
+  assert step(policy, data, e2e_curvature=.0003, **options) == .0003
+  assert not policy.active and not policy.blending
+
+
+def test_driver_override_does_not_prequalify_lower_confidence_paint():
+  policy, data = LanePolicy(), perception(probability=.80)
+  step(policy, data, frames=30, steering_pressed=True, lateral_active=True)
+  assert not policy.active and not policy.blending
+  step(policy, data, frames=round(ARM_TIME / DT) - 1, lateral_active=True)
+  assert not policy.active and policy.blending
+  step(policy, data, lateral_active=True)
+  assert policy.active
+
+
+def test_unavailable_path_keeps_original_trusted_width_admission():
+  policy, data = LanePolicy(), perception(probability=.90)
+  data['lane_lines_prob'][0, 3] = .98
+  data['plan_stds'][0, :, 1] = .51
+  step(policy, data, frames=30)
+  assert not policy.active and not policy.blending
+  step(policy, data, frames=60)
+  assert policy.active and policy.learned_width == pytest.approx(3.6)
+
+
+def test_uncertain_paint_still_requires_strong_confidence_for_fresh_admission():
+  data = perception(probability=.8, std=.21)
   policy = LanePolicy()
   assert step(policy, data, frames=40) == 0.
   data['lane_lines_prob'][0, [3, 5]] = .99
@@ -415,8 +500,8 @@ def test_default_and_explicit_enable(value, expected):
   assert is_enabled(value) is expected
 
 
-def test_arming_interpolates_a_short_probability_dip_without_earning_extra_confidence():
-  policy, data = LanePolicy(), perception()
+def test_arming_interpolates_a_short_probability_dip_on_uncertain_paint_without_earning_confidence():
+  policy, data = LanePolicy(), perception(std=.21)
   step(policy, data, frames=14)
   data['lane_lines_prob'][0, 3] = .90
   step(policy, data, frames=3)
