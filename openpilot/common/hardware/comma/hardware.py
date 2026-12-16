@@ -192,6 +192,11 @@ class HardwareComma(HardwareBase):
       'state': ms.get('state', 'UNKNOWN'),
     }
 
+  def update_network_configuration(self):
+    from openpilot.common.hardware.comma.network import configure_cellular_ttl
+    from openpilot.common.params import Params
+    configure_cellular_ttl(Params().get("GsmApn"), self.get_modem_state().get("modem_version", ""))
+
   def parse_strength(self, percentage):
     if percentage < 25:
       return NetworkStrength.poor

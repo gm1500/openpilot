@@ -61,6 +61,7 @@ class TestNetworkState(unittest.TestCase):
     hardware, samples, _ = self.run_monitor(['wlan0'] * (period_ticks + 2))
     self.assertEqual([tick for tick, _ in samples], [0, period_ticks])
     self.assertEqual(hardware.get_network_type.call_count, 2)
+    self.assertEqual(hardware.update_network_configuration.call_count, 2)
 
   def test_route_read_failure_retries_without_false_connection_change(self):
     for error in (OSError('unavailable'), ValueError('invalid route'), IndexError('incomplete route')):

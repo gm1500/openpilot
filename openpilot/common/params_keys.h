@@ -48,6 +48,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"AolShowAlerts", {PERSISTENT, BOOL, "0"}},
     {"AccessToken", {CLEAR_ON_MANAGER_START | DONT_LOG, STRING}},
     {"AdbEnabled", {PERSISTENT, BOOL}},
+    {"AutoTethering", {PERSISTENT, BOOL, "0"}},
+    {"AutoTetheringActive", {CLEAR_ON_MANAGER_START, STRING}},
     {"AlwaysOnDM", {PERSISTENT, BOOL}},
     {"AlwaysOnDMLock", {PERSISTENT, BOOL}},
     {"ApiCache_FirehoseStats", {PERSISTENT, JSON}},

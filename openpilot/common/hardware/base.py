@@ -91,6 +91,9 @@ class HardwareBase(ABC):
   def get_network_info(self):
     return None
 
+  def update_network_configuration(self):
+    pass
+
   def get_network_type(self):
     return NetworkType.none
 

@@ -25,6 +25,7 @@ def _make_wm(mocker: Mocker, connections=None):
   wm._callback_queue = []
   wm._need_auth = []
   wm._activated = []
+  wm._state_changed = []
   wm._update_networks = mocker.MagicMock()
   wm._update_active_connection_info = mocker.MagicMock()
   wm._get_active_wifi_connection = mocker.MagicMock(return_value=(None, None))
