@@ -3,6 +3,8 @@ import numpy as np
 
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
+from openpilot.selfdrive.car.map_cruise import MapCruise
+from openpilot.selfdrive.car.slc_settings import SLCSettings
 
 
 # WARNING: this value was determined based on the model's training distribution,
@@ -30,6 +32,7 @@ CRUISE_INTERVAL_SIGN = {
 class VCruiseHelper:
   def __init__(self, CP):
     self.CP = CP
+    self.map_cruise = MapCruise(CP)
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
@@ -40,15 +43,22 @@ class VCruiseHelper:
   def v_cruise_initialized(self):
     return self.v_cruise_kph != V_CRUISE_UNSET
 
-  def update_v_cruise(self, CS, enabled, is_metric):
+  def update_v_cruise(self, CS, enabled, is_metric, *, map_enabled=False, map_speed=None, map_gps_time=0., now=0.,
+                      slc_settings=None, map_preview=None):
+    self.map_cruise.update(map_enabled, map_speed, map_gps_time, now, slc_settings or SLCSettings(), is_metric, map_preview, CS.vEgo)
+    if not enabled or not CS.cruiseState.available:
+      self.map_cruise.reset()
     self.v_cruise_kph_last = self.v_cruise_kph
 
     if CS.cruiseState.available:
       if not self.CP.pcmCruise:
         # if stock cruise is completely disabled, then we can use our own set speed logic
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
-        self.v_cruise_cluster_kph = self.v_cruise_kph
         self.update_button_timers(CS, enabled)
+        if enabled and self.v_cruise_initialized:
+          self.v_cruise_kph = self.map_cruise.limit(self.v_cruise_kph, CS, adjusted=self.v_cruise_kph != self.v_cruise_kph_last,
+                                                   held=any(self.button_timers.values()))
+        self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
         self.v_cruise_cluster_kph = CS.cruiseState.speedCluster * CV.MS_TO_KPH
@@ -132,4 +142,6 @@ class VCruiseHelper:
     else:
       self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
 
+    self.map_cruise.reset()
+    self.v_cruise_kph = self.map_cruise.limit(self.v_cruise_kph, CS)
     self.v_cruise_cluster_kph = self.v_cruise_kph

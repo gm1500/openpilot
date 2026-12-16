@@ -684,6 +684,10 @@ class GuiApplication:
   def height(self):
     return self._height
 
+  @property
+  def scale(self):
+    return self._scale
+
   def _load_fonts(self):
     base_chars = set(map(chr, range(32, 127))) | set(EXTRA_FONT_CHARS)
     unifont_chars = set(base_chars)

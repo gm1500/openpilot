@@ -1,0 +1,357 @@
+{
+  "scope": "Compare two Sentry eye renderers using real headless raylib CPU drawing.\n\nExample from the repository root (with its Python dependencies installed):\n  RAYLIB_BACKEND=headless python tools/benchmark_sentry_eye.py     --baseline-ref 456eec7 --output /tmp/sentry-eye-benchmark --images\n\nBuild the UI native libraries first. Timings include black canvas clearing,\nPython animation/state updates and all eye drawing. They exclude presentation,\nIPC, cameras and recording. Desktop results do not establish device timings.\n",
+  "machine": "x86_64",
+  "platform": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python_version": "3.12.16",
+  "baseline_ref": "456eec7",
+  "current_commit": "456eec7796c28a31b6d6932bc73fafa5efac9ff9",
+  "source_sha256": {
+    "before": "c41b5315672261120af952b9ff7283af411c9bbef6140ebeef5e250dff32682c",
+    "after": "4b1e8b6af05bdbc0d2fd9d80620bc60b1dd2142df78951618750475475515b3b"
+  },
+  "native_source_sha256": {
+    "sentry_eye_raster.cc": "fd04e6db02cb6710aa2c80d6fd41a8ac5167e4804223154bd93f0e6fffa375ac",
+    "sentry_glow.py": "6994df8be4ed4ac59d09890e9819f08863ad8d7f0c99db7a8ce500a1d3d23c2e"
+  },
+  "native_library_sha256": "3765ca7a9217f201ea3cc2aca4f66a1193f9053049279a8b9019ea4a9004c436",
+  "native_build_description": "c++ -std=c++17 -O2 -fPIC -shared -Wall -Wextra -Werror -Wshadow openpilot/system/ui/lib/sentry_eye_raster.cc -o openpilot/system/ui/lib/libsentry_eye_raster.so",
+  "first_render_note": "Only the first case includes process-cold library/cache initialization.",
+  "cases": [
+    {
+      "scenario": "quiet",
+      "scale": 1.0,
+      "physical_resolution": [
+        2160,
+        1080
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 6.041595,
+        "after": 3.86151
+      },
+      "before": {
+        "median_ms": 5.455933,
+        "p95_ms": 6.488506149999994,
+        "mean_ms": 5.664090558333333,
+        "min_ms": 5.173206
+      },
+      "after": {
+        "median_ms": 3.3590730000000004,
+        "p95_ms": 4.197719149999998,
+        "mean_ms": 3.592129075,
+        "min_ms": 3.11213
+      },
+      "paired_delta_median_ms": -2.0958445,
+      "median_reduction_percent": 38.43265670601159
+    },
+    {
+      "scenario": "tracking",
+      "scale": 1.0,
+      "physical_resolution": [
+        2160,
+        1080
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 5.722385,
+        "after": 3.673556
+      },
+      "before": {
+        "median_ms": 5.3417705,
+        "p95_ms": 5.956825949999997,
+        "mean_ms": 5.614065141666667,
+        "min_ms": 5.173587
+      },
+      "after": {
+        "median_ms": 3.2646300000000004,
+        "p95_ms": 3.78491205,
+        "mean_ms": 3.3604377833333334,
+        "min_ms": 3.125421
+      },
+      "paired_delta_median_ms": -2.0754825,
+      "median_reduction_percent": 38.884869726245256
+    },
+    {
+      "scenario": "sound",
+      "scale": 1.0,
+      "physical_resolution": [
+        2160,
+        1080
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 6.482821,
+        "after": 3.547978
+      },
+      "before": {
+        "median_ms": 7.2401634999999995,
+        "p95_ms": 8.128710449999998,
+        "mean_ms": 7.392816341666666,
+        "min_ms": 7.006962
+      },
+      "after": {
+        "median_ms": 3.2984014999999998,
+        "p95_ms": 3.8022508999999998,
+        "mean_ms": 3.4816493416666665,
+        "min_ms": 3.112973
+      },
+      "paired_delta_median_ms": -3.9222325000000002,
+      "median_reduction_percent": 54.44299704005303
+    },
+    {
+      "scenario": "gyro",
+      "scale": 1.0,
+      "physical_resolution": [
+        2160,
+        1080
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 5.627631,
+        "after": 3.384261
+      },
+      "before": {
+        "median_ms": 13.6349695,
+        "p95_ms": 15.0310768,
+        "mean_ms": 13.766726975,
+        "min_ms": 12.447931
+      },
+      "after": {
+        "median_ms": 5.105484499999999,
+        "p95_ms": 5.979385,
+        "mean_ms": 5.15766345,
+        "min_ms": 4.195764
+      },
+      "paired_delta_median_ms": -8.552655,
+      "median_reduction_percent": 62.55595217869758
+    },
+    {
+      "scenario": "mixed",
+      "scale": 1.0,
+      "physical_resolution": [
+        2160,
+        1080
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 5.517556,
+        "after": 3.33134
+      },
+      "before": {
+        "median_ms": 14.045178,
+        "p95_ms": 15.99226035,
+        "mean_ms": 14.213134533333333,
+        "min_ms": 12.452417
+      },
+      "after": {
+        "median_ms": 5.2015744999999995,
+        "p95_ms": 6.307235799999998,
+        "mean_ms": 5.345524945833334,
+        "min_ms": 4.273331
+      },
+      "paired_delta_median_ms": -8.7418895,
+      "median_reduction_percent": 62.965407059988856
+    },
+    {
+      "scenario": "fadeout",
+      "scale": 1.0,
+      "physical_resolution": [
+        2160,
+        1080
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 8.810699,
+        "after": 5.493705
+      },
+      "before": {
+        "median_ms": 7.478771500000001,
+        "p95_ms": 8.41856615,
+        "mean_ms": 7.617536708333334,
+        "min_ms": 6.89369
+      },
+      "after": {
+        "median_ms": 3.3850515,
+        "p95_ms": 3.9199503999999976,
+        "mean_ms": 3.4931401041666668,
+        "min_ms": 3.034513
+      },
+      "paired_delta_median_ms": -4.0751065,
+      "median_reduction_percent": 54.737867041398445
+    },
+    {
+      "scenario": "quiet",
+      "scale": 0.5,
+      "physical_resolution": [
+        1080,
+        540
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 1.862137,
+        "after": 1.191085
+      },
+      "before": {
+        "median_ms": 1.5522895,
+        "p95_ms": 1.88785725,
+        "mean_ms": 1.6339310916666667,
+        "min_ms": 1.509505
+      },
+      "after": {
+        "median_ms": 1.0307784999999998,
+        "p95_ms": 1.2269208999999994,
+        "mean_ms": 1.0766813416666667,
+        "min_ms": 0.997854
+      },
+      "paired_delta_median_ms": -0.5245609999999999,
+      "median_reduction_percent": 33.59624606106014
+    },
+    {
+      "scenario": "tracking",
+      "scale": 0.5,
+      "physical_resolution": [
+        1080,
+        540
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 1.84456,
+        "after": 1.413922
+      },
+      "before": {
+        "median_ms": 1.6126255,
+        "p95_ms": 1.943116,
+        "mean_ms": 1.6680302583333333,
+        "min_ms": 1.522675
+      },
+      "after": {
+        "median_ms": 1.0578340000000002,
+        "p95_ms": 1.3525893499999997,
+        "mean_ms": 1.1235342375,
+        "min_ms": 1.00842
+      },
+      "paired_delta_median_ms": -0.536033,
+      "median_reduction_percent": 34.40299685202795
+    },
+    {
+      "scenario": "sound",
+      "scale": 0.5,
+      "physical_resolution": [
+        1080,
+        540
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 1.608364,
+        "after": 1.081379
+      },
+      "before": {
+        "median_ms": 2.6179505,
+        "p95_ms": 3.0103902499999995,
+        "mean_ms": 2.690674508333333,
+        "min_ms": 2.465937
+      },
+      "after": {
+        "median_ms": 1.0604835000000001,
+        "p95_ms": 1.37037005,
+        "mean_ms": 1.1180973,
+        "min_ms": 1.000558
+      },
+      "paired_delta_median_ms": -1.52271,
+      "median_reduction_percent": 59.49184295119407
+    },
+    {
+      "scenario": "gyro",
+      "scale": 0.5,
+      "physical_resolution": [
+        1080,
+        540
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 1.653712,
+        "after": 1.097043
+      },
+      "before": {
+        "median_ms": 4.251021,
+        "p95_ms": 6.429395199999998,
+        "mean_ms": 4.4297057875,
+        "min_ms": 3.925476
+      },
+      "after": {
+        "median_ms": 1.488889,
+        "p95_ms": 2.1887513999999992,
+        "mean_ms": 1.5474719541666666,
+        "min_ms": 1.271957
+      },
+      "paired_delta_median_ms": -2.7576865,
+      "median_reduction_percent": 64.97573171245214
+    },
+    {
+      "scenario": "mixed",
+      "scale": 0.5,
+      "physical_resolution": [
+        1080,
+        540
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 1.61223,
+        "after": 1.09424
+      },
+      "before": {
+        "median_ms": 4.2677119999999995,
+        "p95_ms": 4.74920465,
+        "mean_ms": 4.294875525,
+        "min_ms": 3.917864
+      },
+      "after": {
+        "median_ms": 1.5020185000000001,
+        "p95_ms": 1.7398905,
+        "mean_ms": 1.5117802375,
+        "min_ms": 1.284265
+      },
+      "paired_delta_median_ms": -2.7574765,
+      "median_reduction_percent": 64.80506416552943
+    },
+    {
+      "scenario": "fadeout",
+      "scale": 0.5,
+      "physical_resolution": [
+        1080,
+        540
+      ],
+      "warmup_frames": 60,
+      "measured_frames": 240,
+      "first_render_ms": {
+        "before": 1.612901,
+        "after": 1.24063
+      },
+      "before": {
+        "median_ms": 2.5812555,
+        "p95_ms": 4.06170285,
+        "mean_ms": 2.8073360583333336,
+        "min_ms": 2.440738
+      },
+      "after": {
+        "median_ms": 1.0450599999999999,
+        "p95_ms": 1.7960727999999997,
+        "mean_ms": 1.1642400583333334,
+        "min_ms": 0.980347
+      },
+      "paired_delta_median_ms": -1.5371065000000002,
+      "median_reduction_percent": 59.51350031021727
+    }
+  ]
+}

@@ -1,0 +1,386 @@
+import math
+import unittest
+from types import SimpleNamespace
+
+from opendbc.car.structs import car
+from openpilot.selfdrive.car.cruise import VCruiseHelper, ButtonType, IMPERIAL_INCREMENT
+from openpilot.selfdrive.car.map_cruise import read_map_speed, read_map_display, real_lead_present
+
+
+class TestMapCruise(unittest.TestCase):
+  def setUp(self):
+    self.helper = VCruiseHelper(car.CarParams(openpilotLongitudinalControl=True, pcmCruise=False))
+    self.cs = car.CarState(vEgo=40 / 3.6, cruiseState={'available': True})
+    self.helper.initialize_v_cruise(self.cs, 40)
+    self.now = 100.
+    self.limit = 50.
+    self.enabled = True
+    self.toggle = True
+    self.metric = True
+
+  def tick(self, button=None, pressed=False, ticks=1, fix_time=None):
+    for _ in range(ticks):
+      self.now += .01
+      self.cs.buttonEvents = [] if button is None else [car.CarState.ButtonEvent(type=button, pressed=pressed)]
+      self.helper.update_v_cruise(self.cs, self.enabled, self.metric, map_enabled=self.toggle,
+                                 map_speed=None if self.limit is None else self.limit / 3.6,
+                                 map_gps_time=self.now if fix_time is None else fix_time, now=self.now)
+
+  def tap(self, button):
+    self.tick(button, True)
+    self.tick(button, False)
+
+  def test_default_off_call_preserves_legacy(self):
+    for button, expected in ((ButtonType.accelCruise, 41), (ButtonType.decelCruise, 40)):
+      for pressed in (True, False):
+        self.cs.buttonEvents = [car.CarState.ButtonEvent(type=button, pressed=pressed)]
+        self.helper.update_v_cruise(self.cs, True, True)
+      self.assertEqual(self.helper.v_cruise_kph, expected)
+
+  def test_pcm_lateral_only_and_noncar_are_not_overridden(self):
+    for kwargs in ({'pcmCruise': True, 'openpilotLongitudinalControl': True},
+                   {'pcmCruise': False, 'openpilotLongitudinalControl': False},
+                   {'notCar': True, 'openpilotLongitudinalControl': True},
+                   {'passive': True, 'openpilotLongitudinalControl': True}):
+      self.helper = VCruiseHelper(car.CarParams(**kwargs))
+      self.helper.initialize_v_cruise(self.cs, 40)
+      self.cs.cruiseState.speed = self.cs.cruiseState.speedCluster = 40 / 3.6
+      self.tick(ticks=210)
+      self.assertAlmostEqual(self.helper.v_cruise_kph, 40, places=4)
+      self.assertEqual(self.helper.map_cruise.state(True), 'unsupported')
+      self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+
+  def test_disengaged_and_unavailable_never_auto_engage(self):
+    self.enabled = False
+    self.tick(ticks=210)
+    self.assertEqual(self.helper.v_cruise_kph, 40)
+    self.cs.cruiseState.available = False
+    self.enabled = True
+    self.tick(ticks=210)
+    self.assertEqual(self.helper.v_cruise_kph, 255)
+    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+
+  def test_lower_set_wins_across_speed_zones(self):
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 40)
+    self.assertTrue(self.helper.map_cruise.driver_speed_override)
+    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+    for limit, expected in [(30, 30), (25, 25), (100, 40), (120, 40)]:
+      self.limit = limit
+      self.tick()
+      self.assertEqual(self.helper.v_cruise_kph, expected)
+      self.assertEqual(self.helper.v_cruise_cluster_kph, expected)
+      self.assertEqual(self.helper.map_cruise.target_kph, limit)
+      self.assertEqual(self.helper.map_cruise.state(True), 'active')
+
+  def test_cap_on_set_and_resume_and_no_map_engagement(self):
+    for button in (ButtonType.decelCruise, ButtonType.resumeCruise):
+      with self.subTest(button=button):
+        self.cs.vEgo = 130/3.6
+        self.helper.initialize_v_cruise(self.cs, 120)
+        self.enabled = False
+        self.limit = 70.
+        self.tick(button, True)
+        self.assertEqual(self.helper.map_cruise.state(False), 'armed')
+        self.enabled = True
+        self.tick(button, False)
+        self.helper.initialize_v_cruise(self.cs, 120)
+        self.assertEqual(self.helper.v_cruise_kph, 70)
+        self.assertEqual(self.helper.v_cruise_cluster_kph, 70)
+        self.limit = None
+        self.tick()
+        self.helper.initialize_v_cruise(self.cs, 120)
+        self.assertEqual(self.helper.v_cruise_kph, 130)
+
+  def test_resume_uses_previous_applied_speed_with_a_higher_limit(self):
+    self.helper.initialize_v_cruise(self.cs, 120)
+    self.limit = 90
+    self.tick()
+    self.enabled = False
+    self.limit = 110
+    self.tick(ButtonType.resumeCruise, True)
+    self.enabled = True
+    self.tick(ButtonType.resumeCruise, False)
+    self.helper.initialize_v_cruise(self.cs, 120)
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 90)
+
+  def test_stale_reordered_and_invalid_data_do_not_release_cap(self):
+    self.helper.initialize_v_cruise(self.cs, 130)
+    self.limit = 90
+    self.tick()
+    stamp = self.now
+    for limit, fix_time in ((120, stamp-.5), (120, stamp-4), (120, stamp+1), (120, 0),
+                            (math.nan, None), (math.inf, None), (146, None), (7, None), (None, None)):
+      self.limit = limit
+      self.tick(fix_time=fix_time)
+      self.assertEqual(self.helper.v_cruise_kph, 90)
+      self.assertEqual(self.helper.map_cruise.state(True), 'waiting')
+      self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+    self.limit = 110
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 110)
+    self.limit = 145
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 130)
+
+  def test_disabling_slc_holds_the_visible_set_and_clears_the_hidden_ceiling(self):
+    self.helper.initialize_v_cruise(self.cs, 130)
+    self.limit = 90
+    self.tick()
+    self.toggle = False
+    self.limit = 60
+    self.tick()
+    self.assertEqual(self.helper.map_cruise.state(True), 'off')
+    self.assertEqual(self.helper.v_cruise_kph, 90)
+    self.tap(ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 91)
+    self.toggle = True
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 60)
+    self.limit = 120
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 91)
+
+  def test_plus_minus_starts_at_displayed_speed_and_stays_bounded(self):
+    self.helper.initialize_v_cruise(self.cs, 125)
+    self.limit = 100
+    self.tick()
+    self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 99)
+    self.limit = 120
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 99)
+    self.metric = False
+    self.tap(ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 99 + IMPERIAL_INCREMENT)
+    self.limit = 80
+    self.tick()
+    for _ in range(4):
+      self.tap(ButtonType.accelCruise)
+      self.assertEqual(self.helper.v_cruise_kph, 80)
+    self.limit = 120
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 80)
+
+  def test_no_map_adjustment_becomes_new_driver_maximum(self):
+    self.helper.initialize_v_cruise(self.cs, 130)
+    self.tick()
+    self.limit = None
+    self.tap(ButtonType.decelCruise)
+    self.limit = 120
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 49)
+
+  def test_long_button_hold_and_pedal_cannot_bypass_a_lower_limit(self):
+    self.helper.initialize_v_cruise(self.cs, 130)
+    self.limit = 120
+    self.tick(ButtonType.accelCruise, True)
+    self.limit = 90
+    self.tick(ticks=104)
+    self.assertEqual(self.helper.v_cruise_kph, 90)
+    self.tick(ButtonType.accelCruise, False)
+    self.cs.gasPressed = True
+    self.cs.vEgo = 135/3.6
+    self.limit = 70
+    self.tap(ButtonType.decelCruise)
+    self.cs.gasPressed = False
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 70)
+
+  def test_green_pulse_settles_and_does_not_restart_with_speed_drift(self):
+    self.helper.initialize_v_cruise(self.cs, 130)
+    self.limit = 110
+    self.tick()
+    self.assertEqual(self.helper.map_cruise.adjusting_kph, 110)
+    self.cs.vEgo = 110/3.6
+    self.tick(ticks=120)
+    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+    self.cs.vEgo = 116/3.6
+    self.tick()
+    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+    self.limit = 100
+    self.tick()
+    self.assertEqual(self.helper.map_cruise.adjusting_kph, 100)
+    self.cs.brakePressed = True
+    self.tick()
+    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+
+  def test_transport_staleness_and_heading(self):
+    class SM(dict):
+      pass
+    sm = SM(mapSpeedLimit=SimpleNamespace(gpsMonoTime=int(100e9), speedLimit=50 / 3.6, headingValid=True,
+                                        positionEstimated=False, positionMonoTime=0, distanceAhead=0.))
+    sm.valid = {'mapSpeedLimit': True}
+    sm.logMonoTime = {'mapSpeedLimit': int(100e9)}
+    sm.recv_time = {'mapSpeedLimit': 100.}
+    self.assertAlmostEqual(read_map_speed(sm, 100.)[0], 50 / 3.6)
+    self.assertIsNone(read_map_speed(sm, 101.)[0])
+    sm.recv_time['mapSpeedLimit'] = 101.
+    self.assertIsNone(read_map_speed(sm, 101.)[0])  # stale publisher, fresh receiver
+    sm.logMonoTime['mapSpeedLimit'] = int(104e9)
+    sm.recv_time['mapSpeedLimit'] = 104.
+    self.assertIsNone(read_map_speed(sm, 104.)[0])  # fresh publisher, stale fix
+    sm['mapSpeedLimit'].gpsMonoTime = int(104e9)
+    sm['mapSpeedLimit'].headingValid = False
+    self.assertIsNone(read_map_speed(sm, 104.)[0])
+    sm['mapSpeedLimit'].headingValid = True
+    sm.recv_time['mapSpeedLimit'] = 50000.  # host uptime is unrelated to recorded GPS/CAN time
+    self.assertIsNone(read_map_speed(sm, 104.)[0])
+    self.assertAlmostEqual(read_map_speed(sm, 104., replay=True)[0], 50 / 3.6)
+    self.assertIsNone(read_map_speed(sm, 105., replay=True)[0])
+
+  def test_projected_position_has_separate_freshness_and_preserves_true_gps_age(self):
+    from openpilot.cereal import log
+    class SM(dict):
+      pass
+    event = log.Event.new_message(valid=True, logMonoTime=int(100e9))
+    msg = event.init('mapSpeedLimit')
+    msg.speedLimit, msg.headingValid = 60 / 3.6, True
+    msg.gpsMonoTime = 0  # no live GPS this trip; never relabel the stored point as a new fix
+    msg.positionEstimated, msg.positionMonoTime = True, int(100e9)
+    with log.Event.from_bytes(event.to_bytes()) as decoded:
+      sm = SM(mapSpeedLimit=decoded.mapSpeedLimit)
+      sm.valid = {'mapSpeedLimit': True}
+      sm.logMonoTime = {'mapSpeedLimit': int(100e9)}
+      sm.recv_time = {'mapSpeedLimit': 100.}
+      self.assertAlmostEqual(read_map_speed(sm, 100.)[0] * 3.6, 60., places=4)
+      self.assertEqual(decoded.mapSpeedLimit.gpsMonoTime, 0)
+      sm.logMonoTime['mapSpeedLimit'] = int(101e9)
+      sm.recv_time['mapSpeedLimit'] = 101.
+      self.assertIsNone(read_map_speed(sm, 101.)[0])
+    msg.positionEstimated = False
+    sm['mapSpeedLimit'] = msg
+    self.assertIsNone(read_map_speed(sm, 100.)[0])
+
+  def test_held_sign_is_hidden_when_not_selectable(self):
+    from openpilot.cereal import log
+    class SM(dict):
+      pass
+    event = log.Event.new_message(valid=False, logMonoTime=int(101e9))
+    msg = event.init('mapSpeedLimit')
+    msg.displayValidDEPRECATED = True
+    msg.displaySpeedLimitDEPRECATED = 110 / 3.6
+    msg.displayGpsMonoTimeDEPRECATED = int(100e9)
+    msg.gpsMonoTime = int(101e9)
+    msg.headingValid = True
+    msg.speedLimit = 110 / 3.6
+    with log.Event.from_bytes(event.to_bytes()) as decoded:
+      sm = SM(mapSpeedLimit=decoded.mapSpeedLimit)
+      sm.valid = {'mapSpeedLimit': decoded.valid}
+      sm.logMonoTime = {'mapSpeedLimit': decoded.logMonoTime}
+      sm.recv_time = {'mapSpeedLimit': 101.}
+      self.assertIsNone(read_map_display(sm, 101.))
+      self.assertIsNone(read_map_speed(sm, 101.)[0])
+      sm.logMonoTime['mapSpeedLimit'] = int(102.1e9)
+      sm.recv_time['mapSpeedLimit'] = 102.1
+      self.assertIsNone(read_map_display(sm, 102.1))  # a new packet cannot prolong old display data
+
+  def test_advisory_sign_serialization_does_not_override_legal_target(self):
+    from openpilot.cereal import log
+    class SM(dict):
+      pass
+    for legal in (0., 100 / 3.6):
+      event = log.Event.new_message(valid=legal > 0, logMonoTime=int(100e9))
+      msg = event.init('mapSpeedLimit')
+      self.assertFalse(msg.displayIsAdvisoryDEPRECATED)  # older recordings decode as legal signs
+      msg.speedLimit = legal
+      msg.gpsMonoTime = int(100e9)
+      msg.headingValid = True
+      msg.displayValidDEPRECATED = True
+      msg.displaySpeedLimitDEPRECATED = 50 / 3.6
+      msg.displayGpsMonoTimeDEPRECATED = int(100e9)
+      msg.displayIsAdvisoryDEPRECATED = True
+      with log.Event.from_bytes(event.to_bytes()) as decoded:
+        sm = SM(mapSpeedLimit=decoded.mapSpeedLimit)
+        sm.valid = {'mapSpeedLimit': decoded.valid}
+        sm.logMonoTime = {'mapSpeedLimit': decoded.logMonoTime}
+        sm.recv_time = {'mapSpeedLimit': 100.}
+        self.assertTrue(decoded.mapSpeedLimit.displayIsAdvisoryDEPRECATED)
+        if legal:
+          self.assertAlmostEqual(read_map_display(sm, 100.), legal, places=5)
+          self.assertAlmostEqual(read_map_speed(sm, 100.)[0], legal, places=5)
+        else:
+          self.assertIsNone(read_map_display(sm, 100.))
+          self.assertIsNone(read_map_speed(sm, 100.)[0])
+
+  def test_fresh_advisory_fallback_preserves_legal_priority_and_validity(self):
+    from openpilot.cereal import log
+    class SM(dict):
+      pass
+    event = log.Event.new_message(valid=True, logMonoTime=int(100e9))
+    msg = event.init('mapSpeedLimit')
+    msg.gpsMonoTime = int(100e9)
+    msg.headingValid = True
+    msg.advisorySpeed = 50 / 3.6
+    msg.displayValidDEPRECATED = True
+    msg.displaySpeedLimitDEPRECATED = 30 / 3.6  # display selection/hold is never the fallback source
+    msg.displayGpsMonoTimeDEPRECATED = int(100e9)
+    for legal, expected in ((0., 50.), (100., 100.), (40., 40.)):
+      msg.speedLimit = legal / 3.6
+      event.clear_write_flag()
+      with log.Event.from_bytes(event.to_bytes()) as decoded:
+        sm = SM(mapSpeedLimit=decoded.mapSpeedLimit)
+        sm.valid = {'mapSpeedLimit': decoded.valid}
+        sm.logMonoTime = {'mapSpeedLimit': decoded.logMonoTime}
+        sm.recv_time = {'mapSpeedLimit': 100.}
+        self.assertAlmostEqual(read_map_speed(sm, 100.)[0] * 3.6, expected, places=4)
+        self.assertAlmostEqual(read_map_display(sm, 100.) * 3.6, expected, places=4)
+    sm['mapSpeedLimit'] = msg
+    msg.speedLimit = 0.
+    self.assertIsNone(read_map_speed(sm, 101.)[0])  # stale publisher
+    sm.logMonoTime['mapSpeedLimit'] = int(104e9)
+    sm.recv_time['mapSpeedLimit'] = 104.
+    self.assertIsNone(read_map_speed(sm, 104.)[0])  # fresh publisher, stale GPS
+    msg.gpsMonoTime = int(104e9)
+    msg.headingValid = False
+    self.assertIsNone(read_map_speed(sm, 104.)[0])
+    msg.headingValid = True
+    sm.valid['mapSpeedLimit'] = False
+    self.assertIsNone(read_map_speed(sm, 104.)[0])
+    sm.valid['mapSpeedLimit'] = True
+    for legal in (-1., math.nan, math.inf):
+      msg.speedLimit = legal
+      self.assertIsNone(read_map_speed(sm, 104.)[0])  # malformed legal data is not absence
+    msg.speedLimit = msg.advisorySpeed = 0.
+    self.assertIsNone(read_map_speed(sm, 104.)[0])  # held display alone is insufficient
+
+
+class TestMapPulseLeadPresence(unittest.TestCase):
+  def setUp(self):
+    class SM(dict):
+      pass
+    self.sm = SM(longitudinalPlan=SimpleNamespace(longitudinalPlanSource='cruise'),
+                 radarState=SimpleNamespace(leadOne=SimpleNamespace(present=True), leadTwo=SimpleNamespace(present=False)))
+    self.sm.valid = dict.fromkeys(self.sm, True)
+    self.sm.recv_frame = dict.fromkeys(self.sm, 20)
+    self.sm.recv_time = dict.fromkeys(self.sm, 100.)
+    self.sm.logMonoTime = dict.fromkeys(self.sm, int(100e9))
+
+  def test_either_real_lead_suppresses_pulse_independently_of_plan_source(self):
+    plan, radar = self.sm['longitudinalPlan'], self.sm['radarState']
+    for source in ('cruise', 'lead0', 'lead1', 'e2e'):
+      plan.longitudinalPlanSource = source
+      for lead_one, lead_two in ((True, False), (False, True), (True, True), (False, False)):
+        radar.leadOne.present, radar.leadTwo.present = lead_one, lead_two
+        with self.subTest(source=source, lead_one=lead_one, lead_two=lead_two):
+          self.assertEqual(real_lead_present(self.sm, 10, 100.), lead_one or lead_two)
+
+  def test_stale_invalid_or_previous_drive_radar_cannot_suppress_pulse(self):
+    self.assertFalse(real_lead_present(self.sm, 10, 100.31))
+    self.assertFalse(real_lead_present(self.sm, 10, 99.9))
+    for name, value in (('valid', False), ('recv_frame', 9), ('recv_time', 99.), ('logMonoTime', int(99e9))):
+      data = getattr(self.sm, name)
+      old = data['radarState']
+      data['radarState'] = value
+      self.assertFalse(real_lead_present(self.sm, 10, 100.), name)
+      data['radarState'] = old
+
+  def test_plan_health_does_not_override_fresh_lead_presence(self):
+    for name, value in (('valid', False), ('recv_frame', 9), ('recv_time', 99.), ('logMonoTime', int(99e9))):
+      getattr(self.sm, name)['longitudinalPlan'] = value
+    self.assertTrue(real_lead_present(self.sm, 10, 100.))
+
+
+if __name__ == '__main__':
+  unittest.main()

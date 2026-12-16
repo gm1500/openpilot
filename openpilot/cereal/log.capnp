@@ -570,11 +570,12 @@ struct PandaState @0xa7649e2575e4591e {
 
   # these fields are not used by openpilot, but they're
   # reserved for forks building alternate experiences.
-  controlsAllowedRESERVED1 @38 :Bool;
-  controlsAllowedRESERVED2 @39 :Bool;
+  lateralAllowed @38 :Bool;
+  lateralSupported @39 :Bool;
 
   nmiReset @40 :Bool;
   hardfaultReset @41 :Bool;
+  lateralSuspended @42 :Bool;
 
   enum FaultStatus {
     none @0;
@@ -829,6 +830,15 @@ struct SelfdriveState {
 
   # configurable driving settings
   personality @11 :LongitudinalPersonality;
+  alwaysOnLateralSupported @14 :Bool;
+  alwaysOnLateralRequested @15 :Bool; # fresh host readiness request; not cruise engagement
+  alwaysOnLateralActive @16 :Bool; # request acknowledged by the independent Panda lateral gate
+  alwaysOnLateralSuspended @17 :Bool; # brake/gear pause or Cancel/fault latch
+  alwaysOnLateralFaulted @18 :Bool; # latched host fault; distinct from a benign brake/gear pause
+  alwaysOnLateralRearming @19 :Bool; # clean countdown or bounded firmware handshake
+  alwaysOnLateralRearmRequest @20 :Bool; # one qualified transient-fault recovery attempt
+  alwaysOnLateralSteerWhenBraking @21 :Bool;
+  alwaysOnLateralMinSpeedKph @22 :Float32;
 
   enum AudibleAlert {
     none @0;
@@ -2684,11 +2694,11 @@ struct Event {
     # DO change the name of the field and struct
     # DON'T change the ID (e.g. @107)
     # DON'T change which struct it points to
-    customReserved0 @107 :Custom.CustomReserved0;
-    customReserved1 @108 :Custom.CustomReserved1;
+    mapSpeedLimit @107 :Custom.MapSpeedLimit;
+    mapCruiseState @108 :Custom.MapCruiseState;
     customReserved2 @109 :Custom.CustomReserved2;
-    customReserved3 @110 :Custom.CustomReserved3;
-    customReserved4 @111 :Custom.CustomReserved4;
+    sentryState @110 :Custom.SentryState;
+    sentryRecorderState @111 :Custom.SentryRecorderState;
     customReserved5 @112 :Custom.CustomReserved5;
     customReserved6 @113 :Custom.CustomReserved6;
     customReserved7 @114 :Custom.CustomReserved7;

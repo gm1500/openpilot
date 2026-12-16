@@ -7,12 +7,11 @@ from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
-from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, CLIP_MARGIN, MAX_DRAW_DISTANCE, STOCK_PATH_GRADIENT
+from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, LeadVehicle, CLIP_MARGIN, MAX_DRAW_DISTANCE, STOCK_PATH_GRADIENT
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
-LEAD_BAR_LENGTH = 10.0  # px
-LEAD_BAR_WIDTH = 1.8  # m
+STOP_BAR_LENGTH = 10.0  # px
 LANE_EDGES = (-1.8, 1.8)  # m, a 3.6 m lane for a stop bar without lane lines
 LANE_LINE_PROB = 0.5
 
@@ -31,14 +30,6 @@ def _faded(gradient: Gradient, alpha: float) -> Gradient:
   if alpha >= 1:
     return gradient
   return Gradient(gradient.start, gradient.end, [rl.Color(c.r, c.g, c.b, round(c.a * alpha)) for c in gradient.colors], gradient.stops)
-
-
-class LeadVehicle:
-  def __init__(self):
-    self.bar = np.empty((0, 2), dtype=np.float32)
-    self.d_filter = FirstOrderFilter(0.0, 0.2, 1 / gui_app.target_fps, initialized=False)
-    self.y_filter = FirstOrderFilter(0.0, 0.2, 1 / gui_app.target_fps, initialized=False)
-    self.fade_filter = FirstOrderFilter(0.0, 0.1, 1 / gui_app.target_fps)
 
 
 class StopPoint:
@@ -64,7 +55,7 @@ class StopPoint:
         self.d = self.d + 0.3 * (self.planned_d - self.d) if self.visible else self.planned_d
 
     self._planning = hysteresis(self._planning_filter.update(self.planned_d is not None), self._planning, 0.6, 0.2)
-    # the lead bar already shows stopping behind a lead
+    # A real lead takes precedence over the planned stop.
     behind_lead = any(d < self.d + RADAR_TO_CAMERA + STOP_LEAD_MARGIN for d in lead_distances)
     self._behind_lead = hysteresis(self._behind_lead_filter.update(behind_lead), self._behind_lead, 0.6, 0.1)
     # appear out ahead, not right in front of the car while creeping or stopped,
@@ -93,7 +84,6 @@ class ModelRenderer(BaseModelRenderer):
 
   def __init__(self):
     super().__init__()
-    self._lead_bars = [LeadVehicle(), LeadVehicle()]
     self._stop_point = StopPoint()
     self.has_lead = False
     self._torque_filter = FirstOrderFilter(0, 0.1, 1 / gui_app.target_fps)
@@ -148,45 +138,46 @@ class ModelRenderer(BaseModelRenderer):
       self._draw_path()
 
     if render_lead_indicator:
-      self._update_lead_bars(sm)
+      self._update_markers(sm)
       self._draw_lead_indicator()
     else:
-      self._lead_bars = [LeadVehicle(), LeadVehicle()]
       self._stop_point = StopPoint()
 
-  def _update_lead_bars(self, sm):
+  def _update_markers(self, sm):
     plan = sm['longitudinalPlan']
+    ss, cs = sm['selfdriveState'], sm['carState']
     if plan.longitudinalPlanSource == log.LongitudinalPlan.LongitudinalPlanSource.e2e and len(sm['modelV2'].leadsV3) > 1:
-      leads = [(lead.prob > 0.5, lead.x[0], -lead.y[0]) for lead in list(sm['modelV2'].leadsV3)[:2]]
+      leads = [(lead.prob > 0.5, lead.x[0], -lead.y[0], lead.v[0] - cs.vEgo if lead.v else 0.)
+               if lead.x and lead.y else (False, 0., 0., 0.) for lead in list(sm['modelV2'].leadsV3)[:2]]
     else:
       radar = sm['radarState']
-      leads = [(lead.present, lead.dRel + RADAR_TO_CAMERA, lead.yRel) for lead in (radar.leadOne, radar.leadTwo)]
+      leads = [(lead.present, lead.dRel + RADAR_TO_CAMERA, lead.yRel, lead.vRel) for lead in (radar.leadOne, radar.leadTwo)]
 
     # both leads can be the same vehicle
     if leads[0][0] and abs(leads[1][1] - leads[0][1]) < 3.0:
-      leads[1] = (False, 0.0, 0.0)
-    ss, cs = sm['selfdriveState'], sm['carState']
+      leads[1] = (False, 0.0, 0.0, 0.0)
     # braking disengages without making openpilot unavailable
     available = ss.enabled or ss.engageable or cs.brakePressed
     self.has_lead = available and (leads[0][0] or leads[1][0])
 
     lane = self._path.raw_points
     opacity = 0.8 - 0.4 * self._status.weight(UIStatus.DISENGAGED)
-    for lead, (present, d_rel, y_rel) in zip(self._lead_bars, leads, strict=True):
-      visible = available and present and d_rel < MAX_DRAW_DISTANCE and len(lane) > 0
-      # snap to a new vehicle instead of sliding over
-      if not visible or abs(y_rel - lead.y_filter.x) > 3.0:
-        lead.d_filter.initialized = lead.y_filter.initialized = False
-      lead.fade_filter.update(opacity if visible else 0.0)
-      if visible:
-        lead.bar = self._get_lead_bar(lane, lead.d_filter.update(d_rel), lead.y_filter.update(y_rel))
+    self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
+    for i, (present, d_rel, y_rel, v_rel) in enumerate(leads):
+      if available and present and 0. < d_rel < MAX_DRAW_DISTANCE and len(lane):
+        z = np.interp(d_rel, lane[:, 0], lane[:, 2]) + self._path_offset_z
+        point = self._map_to_screen(d_rel, -y_rel, z)
+        if point is not None:
+          # Keep the indicator above Mici's lower fade and steering torque bar.
+          x, y = point + self._draw_offset()
+          y = min(y, self._rect.y + self._rect.height - 72.)
+          self._lead_vehicles[i] = self._update_lead_vehicle(d_rel, v_rel, (x, y), self._rect, scale=.5)
 
     # the radar is at the front of the car, which is what stops at the planned stop
-    lead_distances = [d_rel for present, d_rel, _ in leads if present]
+    lead_distances = [d_rel for present, d_rel, _, _ in leads if present]
     planning_stop = self._stop_point.update(sm['modelV2'], sm.updated['modelV2'], cs.vEgo, lead_distances)
     d_stop = self._stop_point.d + RADAR_TO_CAMERA
     visible = available and planning_stop and d_stop < MAX_DRAW_DISTANCE and len(lane) > 0
-    # brighter than a lead bar to tell them apart
     self._stop_point.fade_filter.update(opacity + 0.2 if visible else 0.0)
     if visible:
       # a planned stop spans the lane instead of a car
@@ -196,12 +187,11 @@ class ModelRenderer(BaseModelRenderer):
         line = ll.raw_points
         y = np.interp(d_stop, line[:, 0], line[:, 1]) - path_y if prob > LANE_LINE_PROB and len(line) else default
         edges.append(f.update(y))
-      self._stop_point.bar = self._get_lead_bar(lane, d_stop, 0.0, edges)
+      self._stop_point.bar = self._get_stop_bar(lane, d_stop, edges)
 
-  def _get_lead_bar(self, lane, d_rel, y_rel, edges=(-LEAD_BAR_WIDTH / 2, LEAD_BAR_WIDTH / 2)):
-    # bar on the road behind the lead, following the lane
+  def _get_stop_bar(self, lane, d_rel, edges):
     x = np.array([d_rel, d_rel - min(6.0, 0.25 * d_rel)])
-    y = np.interp(x, lane[:, 0], lane[:, 1]) - np.interp(d_rel, lane[:, 0], lane[:, 1]) - y_rel
+    y = np.interp(x, lane[:, 0], lane[:, 1]) - np.interp(d_rel, lane[:, 0], lane[:, 1])
     z = np.interp(x, self._path.raw_points[:, 0], self._path.raw_points[:, 2]) + self._path_offset_z
     corners = np.vstack((np.column_stack((x, y + edges[0], z)), np.column_stack((x, y + edges[1], z))[::-1]))
     pts = self._car_space_transform @ corners.T
@@ -209,7 +199,7 @@ class ModelRenderer(BaseModelRenderer):
 
     far, near = bar[[0, 3]], bar[[1, 2]]
     length = np.linalg.norm(near.mean(axis=0) - far.mean(axis=0))
-    bar[[1, 2]] = far + (near - far) * np.clip(length, 3.0, LEAD_BAR_LENGTH) / length
+    bar[[1, 2]] = far + (near - far) * np.clip(length, 3.0, STOP_BAR_LENGTH) / length
     return bar.astype(np.float32)
 
   def _get_ll_color(self, prob: float, adjacent: bool, left: bool):
@@ -241,7 +231,7 @@ class ModelRenderer(BaseModelRenderer):
         continue
 
       color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1))
-      draw_polygon(self._rect, lane_line.projected_points + offset, color)
+      self._draw_overlay(lane_line.projected_points + offset, color)
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
@@ -249,7 +239,7 @@ class ModelRenderer(BaseModelRenderer):
 
       # if closest lane lines are not confident, make road edges green
       color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), float(self._lane_line_probs[i + 1]) < 0.25, i == 0)
-      draw_polygon(self._rect, road_edge.projected_points + offset, color)
+      self._draw_overlay(road_edge.projected_points + offset, color)
 
   def _draw_path(self):
     if not self._path.projected_points.size:
@@ -258,13 +248,13 @@ class ModelRenderer(BaseModelRenderer):
     path_pts = self._path.projected_points + self._draw_offset()
 
     if not ui_state.has_longitudinal_control:
-      draw_polygon(self._rect, path_pts, gradient=_faded(STOCK_PATH_GRADIENT, self._visible))
+      self._draw_overlay(path_pts, gradient=_faded(STOCK_PATH_GRADIENT, self._visible), path=True)
     elif len(self._path_gradient.colors) > 1:
-      draw_polygon(self._rect, path_pts, gradient=_faded(self._path_gradient, self._visible))
+      self._draw_overlay(path_pts, gradient=_faded(self._path_gradient, self._visible), path=True)
     else:
-      draw_polygon(self._rect, path_pts, rl.Color(255, 255, 255, round(30 * self._visible)))
+      self._draw_overlay(path_pts, rl.Color(255, 255, 255, round(30 * self._visible)), path=True)
 
   def _draw_lead_indicator(self):
-    offset = self._draw_offset()
-    for lead in (*self._lead_bars, self._stop_point):
-      draw_polygon(self._rect, lead.bar + offset, rl.Color(255, 255, 255, int(255 * lead.fade_filter.x)))
+    super()._draw_lead_indicator()
+    stop = self._stop_point
+    draw_polygon(self._rect, stop.bar + self._draw_offset(), rl.Color(255, 255, 255, int(255 * stop.fade_filter.x)))

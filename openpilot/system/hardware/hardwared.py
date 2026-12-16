@@ -18,6 +18,7 @@ from openpilot.common.params import Params
 from openpilot.common.realtime import DT_HW
 from openpilot.selfdrive.selfdrived.alertmanager import set_offroad_alert
 from openpilot.common.hardware import HARDWARE, COMMA_HARDWARE, PC
+from openpilot.common.hardware.comma.hardware import get_default_route_iface
 from openpilot.common.basedir import BASEDIR
 from openpilot.common.git import get_short_branch
 from openpilot.common.hardware.usb import CHESTNUT_FW_VERSION, CHESTNUT_USB_PRODUCT, get_usb_state, get_usb_topology, is_chestnut_usb_id, set_usb_state
@@ -25,6 +26,7 @@ from openpilot.common.linux import LinuxSystemStats
 from openpilot.system.loggerd.config import get_available_percent
 from openpilot.common.swaglog import cloudlog
 from openpilot.system.hardware.power_monitoring import PowerMonitoring
+from openpilot.system.sentry.config import read_runtime
 from openpilot.system.hardware.fan_controller import FanController
 from openpilot.system.hardware.chestnut.monitoring import chestnut_state_thread
 from openpilot.system.hardware.chestnut.status import ChestnutStatus
@@ -159,14 +161,28 @@ def hw_state_thread(end_event, hw_queue):
   count = 0
   prev_hw_state = None
   prev_usb_topology = set()
+  prev_route_iface = None
+  route_read_failed = False
 
   while not end_event.is_set():
     usb_topology = get_usb_topology()
     usb_changed = usb_topology != prev_usb_topology
+    route_iface = prev_route_iface
+    route_read_ok = False
+    if COMMA_HARDWARE:
+      try:
+        route_iface = get_default_route_iface()
+        route_read_ok = True
+      except (OSError, ValueError, IndexError):
+        route_read_failed = True
+    # A failed periodic sample may have fallen back to cellular. Resample after
+    # the route probe recovers even if its interface did not change.
+    route_changed = route_read_ok and (route_read_failed or route_iface != prev_route_iface)
 
-    # these are expensive calls. update every 10s or when USB devices change
-    if (count % int(10. / DT_HW)) == 0 or usb_changed:
-      prev_usb_topology = usb_topology
+    # A new client default route must reach Sentry before its arming countdown
+    # ends. The hotspot's local subnet is not a default route. Keep expensive
+    # hardware calls at 10s otherwise, apart from USB topology changes.
+    if (count % int(10. / DT_HW)) == 0 or usb_changed or route_changed:
       try:
         network_type = HARDWARE.get_network_type()
         modem_temps = HARDWARE.get_modem_temperatures()
@@ -185,12 +201,19 @@ def hw_state_thread(end_event, hw_queue):
           usb_state=get_usb_state(),
         )
 
+        # This thread is the only producer of the size-one queue. Replace an
+        # unread old sample so a connection change cannot be lost for 10s.
         try:
-          hw_queue.put_nowait(hw_state)
-        except queue.Full:
+          hw_queue.get_nowait()
+        except queue.Empty:
           pass
+        hw_queue.put_nowait(hw_state)
 
         prev_hw_state = hw_state
+        prev_usb_topology = usb_topology
+        if route_read_ok:
+          prev_route_iface = route_iface
+          route_read_failed = False
       except Exception:
         cloudlog.exception("Error getting hardware state")
 
@@ -334,7 +357,13 @@ def hardware_thread(end_event, hw_queue) -> None:
     all_comp_temp = all_temp_filter.update(max(temp_sources))
     msg.deviceState.maxTempC = all_comp_temp
 
+    sentry_runtime = read_runtime()
+    sentry_capture = bool(sentry_runtime.get('capture')) and not onroad_conditions['ignition']
     msg.deviceState.fanSpeedPercentDesired = fan_controller.update(all_comp_temp, onroad_conditions["ignition"])
+    if sentry_capture or sentry_runtime.get('phase') == 'Cooling down':
+      # Parked capture has no moving air; permit cooling above the stock 30% offroad cap.
+      msg.deviceState.fanSpeedPercentDesired = max(msg.deviceState.fanSpeedPercentDesired,
+                                                  int(min(100, max(20, 20+(all_comp_temp-50)*4))))
 
     is_offroad_for_5_min = (started_ts is None) and ((not started_seen) or (off_ts is None) or (time.monotonic() - off_ts > 60 * 5))
     if is_offroad_for_5_min and offroad_comp_temp > OFFROAD_DANGER_TEMP:
@@ -402,7 +431,8 @@ def hardware_thread(end_event, hw_queue) -> None:
       except Exception:
         pass
 
-    should_pwrsave = not onroad_conditions["ignition"] and msg.deviceState.screenBrightnessPercent < 1e-3
+    # camerad requires the big cluster. Eye brightness must not toggle CPU policy.
+    should_pwrsave = not onroad_conditions["ignition"] and not sentry_capture and msg.deviceState.screenBrightnessPercent < 1e-3
     if should_pwrsave != pwrsave or (count == 0):
       HARDWARE.set_power_save(should_pwrsave)
     pwrsave = should_pwrsave
