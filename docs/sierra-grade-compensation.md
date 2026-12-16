@@ -94,6 +94,36 @@ activation configuration, applied relative correction and integral transfer.
 `carControl.gradeCompensation.valid` authorizes the applied force including a
 bounded withdrawal; it is distinct from estimator validity.
 
+### Fixed-reference comparison
+
+When Sierra grade compensation is enabled, `controlsd` also logs a hypothetical
+correction in `controlsState.gradeCompensation`. The live controller continues
+to capture its own reference. The comparison has no connection to the PID,
+planner or actuator requests and saves no state across drives.
+
+Use rows with `shadowValid` set. Compare `shadowAccel` with `appliedAccel` at
+the same timestamp. The diagnostic smooths `estimateAccel` with a first-order
+filter (time constant 0.5 s, coefficient dt / (0.5 + dt)) and records the result
+as `shadowFilteredAccel`. It subtracts `shadowReferenceAccel` (+0.33 m/s²) and
+runs a separate copy of the five-second blend, 0.1 m/s³ slew limit and ±0.5 m/s²
+cap. This estimates the feedforward term alone, assuming unclipped transfers.
+It cannot predict the resulting speed or closed-loop integral response.
+
+The fixed offset comes from five drives on one truck. `shadowProfileValid`
+requires the LSM6DS3TR-C sensor and calibrated roll, pitch and yaw each within
+0.005 rad of the recorded mount profile. This checks plausibility only. Another
+truck, a different load or a remount can change the offset even if the check
+passes. Revalidate the offset in those cases.
+
+Logging a valid comparison requires an active live reference, grade permission,
+a qualified estimate and at least 90 km/h. The filter restarts after gaps.
+Trusted gaps keep the private limiter state while its blend decays. A new epoch,
+permission loss or profile mismatch clears the comparison. A diagnostic exception
+disables the comparison until the next process start. Older learner fields are
+reserved for decoding historical logs.
+
+### Earlier validation
+
 Tests cover sensor axes and mounting rotation, acceleration subtraction, freshness,
 repeated samples, isolated/sustained outliers, calibration changes, slip, constant
 offset cancellation, persistent hills, initial integral overlap, handoffs, clipping

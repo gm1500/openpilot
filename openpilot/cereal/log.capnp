@@ -890,6 +890,21 @@ struct ControlsState @0x97ff69c53601abf1 {
     enabled @7 :Bool;
     appliedAccel @8 :Float32;
     integralTransfer @9 :Float32;
+
+    # Reserved for reading older learner logs. No learner runs on this branch.
+    learnedReference @10 :Float32;
+    learnedValid @11 :Bool;
+    learnedBlocks @12 :UInt32;
+    learnedFromPrior @13 :Bool;
+    learnedBlockAccel @14 :Float32;
+    learnedStorageError @15 :Bool;
+
+    # Diagnostic comparison only. Use the acceleration fields only when shadowValid.
+    shadowReferenceAccel @16 :Float32; # configured offset, m/s^2
+    shadowFilteredAccel @17 :Float32; # smoothed observation before subtracting offset, m/s^2
+    shadowAccel @18 :Float32; # hypothetical correction after blending and limits, m/s^2
+    shadowValid @19 :Bool;
+    shadowProfileValid @20 :Bool; # compatible sensor and calibrated mount
   }
 
   longitudinalPlanMonoTime @28 :UInt64;

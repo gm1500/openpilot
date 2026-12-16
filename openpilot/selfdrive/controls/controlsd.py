@@ -22,6 +22,7 @@ from openpilot.selfdrive.controls.lib.latcontrol_curvature import LatControlCurv
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.grade_control import GradeControl
+from openpilot.selfdrive.controls.lib.grade_shadow import SierraGradeShadow
 from openpilot.selfdrive.controls.lib.sierra_longcontrol import SierraLongControl
 from openpilot.selfdrive.modeld.modeld import LAT_SMOOTH_SECONDS
 from openpilot.selfdrive.locationd.helpers import PoseCalibrator, Pose
@@ -44,6 +45,7 @@ class Controls:
     self.grade_supported = self.CP.carFingerprint == GM_CAR.CHEVROLET_SILVERADO and self.CP.openpilotLongitudinalControl
     # Read once per controlsd start; no live parameter changes during engagement.
     self.grade_enabled = self.grade_supported and self.params.get_bool("SierraGradeCompensation")
+    self.grade_shadow = SierraGradeShadow(DT_CTRL) if self.grade_enabled else None
     self.grade_control = GradeControl()
     self.grade_estimate = None
     grade_services = ['accelerometer'] if self.grade_supported else []
@@ -240,6 +242,15 @@ class Controls:
       cs.gradeCompensation.enabled = self.grade_enabled
       cs.gradeCompensation.appliedAccel = float(self.LoC.grade_accel)
       cs.gradeCompensation.integralTransfer = float(self.LoC.grade_integral_transfer)
+      if self.grade_shadow is not None:
+        try:
+          self.grade_shadow.publish(cs.gradeCompensation, estimate, speed=CS.vEgo,
+                                    active=CC.gradeCompensation.valid and self.LoC.grade_compensation.reference is not None,
+                                    calibration=self.sm['extrinsicsCalibration'], source=self.sm['accelerometer'].source)
+        except Exception:
+          # A diagnostic fault must never interrupt control or repeat at 100 Hz.
+          self.grade_shadow = None
+          cloudlog.exception("Disabling Sierra grade shadow telemetry")
 
     # trigger the car's stock driver monitoring escalation
     CC.driverMonitoringEscalation = cs.forceDecel
