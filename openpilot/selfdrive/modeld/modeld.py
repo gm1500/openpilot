@@ -30,6 +30,7 @@ from openpilot.cereal.services import SERVICE_LIST
 from openpilot.cereal.visionipc import VisionStreamType
 from msgq.visionipc import VisionIpcClient, VisionBuf
 from opendbc.car.car_helpers import get_demo_car_params
+from opendbc.car.gm.values import GMFlags
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.params import Params
 from openpilot.common.hardware.usb import cable_connected, usb_host_connected
@@ -43,6 +44,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+from openpilot.selfdrive.modeld.lane_policy import LanePolicy, is_enabled
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -318,8 +320,9 @@ def main(demo=False):
   # messaging
   pub_socks = ["modelV2", "drivingModelData", "cameraOdometry"] + (["chestnutGpuState"] if CHESTNUT else [])
   pm = PubMaster(pub_socks)
+  # Sample 100 Hz car state/control at the camera cadence for frequency checks.
   sm = SubMaster(["deviceState", "carState", "narrowRoadCameraState", "extrinsicsCalibration", "driverMonitoringState",
-                  "carControl", "controlsState", "lateralDelay"])
+                  "carControl", "controlsState", "lateralDelay"], frequency=ModelConstants.MODEL_RUN_FREQ)
 
   publish_state = PublishState()
   params = Params()
@@ -350,6 +353,8 @@ def main(demo=False):
   prev_action = log.ModelDataV2.Action()
 
   DH = DesireHelper()
+  nudgeless_supported = CP.brand == "gm" and bool(CP.flags & GMFlags.HAS_BSM)
+  lane_policy = LanePolicy(cloudlog)
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -385,10 +390,15 @@ def main(demo=False):
       meta_extra = meta_main
 
     sm.update(0)
-    # AOL alone can follow the model path, but cannot request a lane change.
-    # Clear a pending pulse on the very frame cruise disengages.
-    lane_change_allowed = sm['carControl'].enabled and sm['carControl'].latActive
-    desire = DH.desire if lane_change_allowed else log.Desire.none
+    # Settings are sampled together so inference and the state update use the
+    # same permission. AOL-only maneuvers require the separate opt-in.
+    nudgeless = nudgeless_supported and bool(params.get("NudgelessLaneChange", return_default=True))
+    aol_nudgeless = nudgeless and bool(params.get("AolNudgelessLaneChange", return_default=True))
+    lateral_inputs_valid = (extrinsics_calibration_seen and sm.all_checks(['carState', 'carControl']) and sm['carState'].canValid and
+                            math.isfinite(sm['carState'].vEgo) and math.isfinite(sm['carState'].steeringTorque))
+    lateral_active = lateral_inputs_valid and sm['carControl'].latActive
+    desire = DH.prepare_model_desire(sm['carState'], lateral_active,
+                                    cruise_enabled=sm['carControl'].enabled, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
     is_rhd = sm["driverMonitoringState"].isRHD
     frame_id = sm["narrowRoadCameraState"].frameId
     v_ego = max(sm["carState"].vEgo, 0.)
@@ -460,17 +470,27 @@ def main(demo=False):
       if not sm['carControl'].latActive:
         prev_action.desiredCurvature = sm['controlsState'].curvature
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego)
+      lane_policy_enabled = is_enabled(params.get("LanePolicyEnabled", return_default=True))
+      # Keep the native low-speed curvature hold and all model longitudinal outputs.
+      centering_allowed = lateral_active and v_ego > MIN_LAT_CONTROL_SPEED
+      action.desiredCurvature = lane_policy.update(
+        model_output, action.desiredCurvature, v_ego, blinkers_active=sm['carState'].leftBlinker or sm['carState'].rightBlinker,
+        lane_policy_enabled=lane_policy_enabled and lateral_inputs_valid, lateral_active=centering_allowed, steering_pressed=sm['carState'].steeringPressed,
+        frame_time=meta_main.timestamp_eof / 1e9, lane_change_active=DH.lane_change_state != log.LaneChangeState.off)
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,
                      frame_drop_ratio, meta_main.timestamp_eof, model_execution_time, extrinsics_calibration_seen)
       modelv2_send.modelV2.big = model.chestnut
+      lane_policy.fill_state(modelv2_send.modelV2.lanePolicy, lane_policy_enabled,
+                             centering_allowed, sm['carState'].steeringPressed)
 
       desire_state = modelv2_send.modelV2.meta.desireState
       l_lane_change_prob = desire_state[log.Desire.laneChangeLeft]
       r_lane_change_prob = desire_state[log.Desire.laneChangeRight]
       lane_change_prob = l_lane_change_prob + r_lane_change_prob
-      DH.update(sm['carState'], lane_change_allowed, lane_change_prob)
+      DH.update(sm['carState'], lateral_active, lane_change_prob,
+                cruise_enabled=sm['carControl'].enabled, nudgeless=nudgeless, aol_nudgeless=aol_nudgeless)
       modelv2_send.modelV2.meta.laneChangeState = DH.lane_change_state
       modelv2_send.modelV2.meta.laneChangeDirection = DH.lane_change_direction
 

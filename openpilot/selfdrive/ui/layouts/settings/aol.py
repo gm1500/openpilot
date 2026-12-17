@@ -4,7 +4,7 @@ from openpilot.common.params import Params
 from openpilot.selfdrive.car.aol_settings import AOLSettings
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.widgets import Widget
-from openpilot.system.ui.widgets.list_view import ListItem, MultipleButtonAction, toggle_item
+from openpilot.system.ui.widgets.list_view import ListItem, MultipleButtonAction, ToggleAction, toggle_item
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 
 
@@ -30,6 +30,18 @@ class AOLSpeedButtons(MultipleButtonAction):
       self.params.put('AolMinSpeedKph', speed * scale, block=True)
 
 
+class AOLLaneChangeOption(ListItem[ToggleAction]):
+  """Indent the dependent AOL option under Nudgeless Lane Changes."""
+  INDENT = 60
+
+  def set_position(self, x, y):
+    super().set_position(x + self.INDENT, y)
+
+  def set_parent_rect(self, parent_rect):
+    super().set_parent_rect(parent_rect)
+    self._rect.width = max(0, parent_rect.width - self.INDENT)
+
+
 class AOLLayout(Widget):
   def __init__(self):
     super().__init__()
@@ -52,7 +64,18 @@ class AOLLayout(Widget):
       'Off by default. Steering faults, driver-monitoring, collision and blindspot warnings remain enabled.',
       initial_state=self.params.get('AolShowAlerts', return_default=True),
       callback=lambda value: self.params.put_bool('AolShowAlerts', value, block=True))
-    self.items = [self.enable, self.braking, self.speed, self.show_alerts]
+    self.nudgeless = toggle_item('Nudgeless Lane Changes',
+      'With cruise engaged, signal once to request one lane change without a steering nudge. ' +
+      'Requires detected GM blind spot monitoring. Check the adjacent lane before signaling. ' +
+      'If blocked, cancel the signal and try again when clear.',
+      initial_state=self.params.get('NudgelessLaneChange', return_default=True),
+      callback=lambda value: self.params.put_bool('NudgelessLaneChange', value, block=True))
+    self.aol_nudgeless = AOLLaneChangeOption('Also in AOL Mode', description=
+      'Extend Nudgeless Lane Changes to AOL steering while cruise is off. ' +
+      'Requires Always on Steering and Nudgeless Lane Changes. When off, AOL does not initiate lane changes.',
+      action_item=ToggleAction(initial_state=self.params.get('AolNudgelessLaneChange', return_default=True),
+        callback=lambda value: self.params.put_bool('AolNudgelessLaneChange', value, block=True)))
+    self.items = [self.enable, self.braking, self.speed, self.show_alerts, self.nudgeless, self.aol_nudgeless]
     self.scroller = self._child(Scroller(self.items, spacing=0, line_separator=True))
     self._update_state()
 
@@ -64,6 +87,10 @@ class AOLLayout(Widget):
     self.speed.action_item.set_enabled(enabled)
     self.show_alerts.action_item.set_state(bool(self.params.get('AolShowAlerts', return_default=True)))
     self.show_alerts.action_item.set_enabled(enabled)
+    nudgeless = bool(self.params.get('NudgelessLaneChange', return_default=True))
+    self.nudgeless.action_item.set_state(nudgeless)
+    self.aol_nudgeless.action_item.set_state(bool(self.params.get('AolNudgelessLaneChange', return_default=True)))
+    self.aol_nudgeless.action_item.set_enabled(enabled and nudgeless)
 
   def _render(self, rect):
     self.scroller.render(rect)

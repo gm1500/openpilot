@@ -118,6 +118,11 @@ def run_startup_smoke():
         line.z = [0.0] * 33
     model.laneLineProbs = [0.9] * 4
     model.roadEdgeStds = [0.2, 0.2]
+    model.lanePolicy.valid = True
+    model.lanePolicy.enabled = True
+    model.lanePolicy.active = True
+    model.lanePolicy.leftSource = 'painted'
+    model.lanePolicy.rightSource = 'painted'
 
     def receive(_timeout):
       now = time.monotonic()

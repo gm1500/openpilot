@@ -14,7 +14,7 @@ def hud(monkeypatch):
     'selfdriveState': NS(personality='standard', enabled=False),
     'carState': NS(vCruiseCluster=100., vEgoCluster=15., vEgo=14.),
   }
-  ui = NS(sm=sm, received_since_started=lambda service: True, is_metric=True,
+  ui = NS(sm=sm, received_since_started=lambda service: True, is_metric=True, lane_policy_enabled=True,
           status=hud_module.UIStatus.DISENGAGED)
   monkeypatch.setattr(hud_module, 'ui_state', ui)
   monkeypatch.setattr(hud_module.rl, 'get_time', lambda: now[0])
@@ -88,9 +88,16 @@ def test_mici_gap_taps_follow_the_native_indicator_inside_the_side_panel(hud, mo
   target = renderer._gap_lane_button
   monkeypatch.setattr(target, '_update_state', Mock())
   monkeypatch.setattr(target, '_process_mouse_events', Mock())
+  lines = Mock()
+  monkeypatch.setattr(rl, 'draw_line_ex', lines)
   side = rl.Rectangle(0, 0, 72, 240)
   renderer.render_steering_wheel(side, show_gap=True)
   assert target.is_visible
+  assert lines.call_count == 2
+  assert all(c.args[-1] is hud_module.LANE_GREEN for c in lines.call_args_list)
+  hud.ui.lane_policy_enabled = False
+  renderer.render_steering_wheel(side, show_gap=True)
+  assert lines.call_args.args[-1] is hud_module.ICON_GREY
   assert target.rect.x == side.x and target.rect.width == side.width
   assert target.rect.y <= 96 and 155 < target.rect.y + target.rect.height < 180
   renderer.render_steering_wheel(side, show_gap=False)

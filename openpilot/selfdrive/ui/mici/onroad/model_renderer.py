@@ -1,3 +1,4 @@
+import time
 import numpy as np
 import raylib_nb as rl
 from openpilot.cereal import log
@@ -8,6 +9,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, LeadVehicle, CLIP_MARGIN, MAX_DRAW_DISTANCE, STOCK_PATH_GRADIENT
+from openpilot.selfdrive.ui.onroad.overlay_style import lane_policy_colors
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
@@ -202,11 +204,11 @@ class ModelRenderer(BaseModelRenderer):
     bar[[1, 2]] = far + (near - far) * np.clip(length, 3.0, STOP_BAR_LENGTH) / length
     return bar.astype(np.float32)
 
-  def _get_ll_color(self, prob: float, adjacent: bool, left: bool):
+  def _get_ll_color(self, prob: float, adjacent: bool, left: bool, paint=None):
     alpha = np.clip(prob, 0.0, 0.7) * self._visible
     if adjacent:
-      _base_color = self._status.color(LANE_LINE_COLORS)
-      color = rl.Color(_base_color.r, _base_color.g, _base_color.b, int(alpha * 255))
+      base = self._status.color(LANE_LINE_COLORS)
+      color = rl.Color(*(paint or (base.r, base.g, base.b)), int(alpha * 255))
 
       # turn adjacent lls orange if torque is high
       torque = self._torque_filter.x
@@ -223,14 +225,15 @@ class ModelRenderer(BaseModelRenderer):
     return color
 
   def _draw_lane_lines(self):
-    """Draw lane lines and road edges. Two closest lines should be green (lane line or road edges)."""
+    """Keep high-torque warnings above lane-centering colors."""
+    colors = lane_policy_colors(ui_state, time.monotonic())
     offset = self._draw_offset()
 
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size == 0:
         continue
 
-      color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1))
+      color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1), colors[i])
       self._draw_overlay(lane_line.projected_points + offset, color)
 
     for i, road_edge in enumerate(self._road_edges):

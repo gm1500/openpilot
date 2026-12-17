@@ -1,10 +1,12 @@
 import colorsys
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass, field
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
-from openpilot.selfdrive.ui.onroad.overlay_style import BOTTOM_FADE_FRACTION, ENTRY_FADE_FRACTION, PATH_END_FADE_FRACTION, nominal_lane_width
+from openpilot.selfdrive.ui.onroad.overlay_style import (BOTTOM_FADE_FRACTION, ENTRY_FADE_FRACTION, PATH_END_FADE_FRACTION,
+                                                       lane_policy_colors, nominal_lane_width)
 from openpilot.system.ui.lib.overlay import draw_overlay
 from openpilot.system.ui.lib.polygon import Gradient
 from openpilot.system.ui.widgets import Widget
@@ -241,12 +243,13 @@ class ModelRenderer(Widget):
 
   def _draw_lane_lines(self):
     """Draw lane lines and road edges"""
+    colors = lane_policy_colors(ui_state, time.monotonic())
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size == 0:
         continue
 
       alpha = np.clip(self._lane_line_probs[i], 0.0, 0.7)
-      color = rl.Color(255, 255, 255, int(alpha * 255))
+      color = rl.Color(*(colors[i] or (255, 255, 255)), int(alpha * 255))
       self._draw_overlay(lane_line.projected_points, color)
 
     for i, road_edge in enumerate(self._road_edges):

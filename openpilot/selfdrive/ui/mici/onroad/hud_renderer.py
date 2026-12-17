@@ -1,4 +1,5 @@
 import math
+import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass
@@ -7,7 +8,7 @@ from openpilot.selfdrive.ui.mici.onroad import DIMMED_ICON_ALPHA, glow_highlight
 from openpilot.selfdrive.ui.mici.onroad.confidence_ball import SHADOW_ALPHA, SHADOW_OFFSET, SHADOW_SIGMA
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade, lerp_color
 from openpilot.selfdrive.ui.mici.onroad.torque_bar import TorqueBar
-from openpilot.selfdrive.ui.onroad.gap_lane_button import GapLaneButton
+from openpilot.selfdrive.ui.onroad.gap_lane_button import GapLaneButton, ICON_GREY, LANE_GREEN
 from openpilot.selfdrive.ui.onroad.aol_button import AOLButton
 from openpilot.selfdrive.ui.onroad.speed_limit import SpeedLimitButton
 from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus, ChestnutState
@@ -86,8 +87,14 @@ def _draw_text(font: rl.Font, text: str, pos: rl.Vector2, size: int, alpha: floa
 
 class GapTouchTarget(GapLaneButton):
   def _render(self, rect):
-    # Mici already draws the gap bars as part of its longitudinal indicator.
-    pass
+    # Frame Mici's native gap bars in the existing 72 px panel.
+    cx = rect.x + rect.width / 2
+    color = LANE_GREEN if ui_state.lane_policy_enabled else ICON_GREY
+    for side in (-1, 1):
+      rl.draw_line_ex(rl.Vector2(cx + side * 23, rect.y + 38), rl.Vector2(cx + side * 31, rect.y + 86), 3., color)
+    progress = self._gesture.progress(time.monotonic())
+    if progress > 0:
+      rl.draw_ring(rl.Vector2(cx, rect.y + 29), 23., 26., -90, -90 + 360 * progress, 64, LANE_GREEN)
 
 
 class HudRenderer(Widget):

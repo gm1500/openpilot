@@ -109,6 +109,7 @@ class UIState:
     self.initial_cruise_speed: int = self.params.get("InitialCruiseSpeedKph", return_default=True)
     self.is_release = self.params.get_bool("IsReleaseBranch")
     self.always_on_dm: bool = self.params.get_bool("AlwaysOnDM")
+    self.lane_policy_enabled: bool = self.params.get("LanePolicyEnabled", return_default=True)
     self.always_on_lateral: bool = bool(self.params.get("AlwaysOnLateral", return_default=True))
     self.navigation_enabled: bool = self.params.get_bool("NavigationEnabled")
     self.nav_destination_set: bool = self.params.get("NavDestination") is not None
@@ -313,6 +314,10 @@ class UIState:
     self.map_cruise_state = "waiting" if enabled else "off"
     self.map_cruise_pulsing = False
 
+  def set_lane_policy_enabled(self, enabled: bool) -> None:
+    self.params.put_bool("LanePolicyEnabled", enabled, block=True)
+    self.lane_policy_enabled = enabled
+
   def set_always_on_lateral(self, enabled: bool) -> None:
     self.params.put_bool("AlwaysOnLateral", enabled, block=True)
     self.always_on_lateral = enabled
@@ -332,6 +337,7 @@ class UIState:
     self.is_metric = self.params.get_bool("IsMetric")
     self.initial_cruise_speed = self.params.get("InitialCruiseSpeedKph", return_default=True)
     self.always_on_dm = self.params.get_bool("AlwaysOnDM")
+    self.lane_policy_enabled = self.params.get("LanePolicyEnabled", return_default=True)
     self.always_on_lateral = bool(self.params.get("AlwaysOnLateral", return_default=True))
     self.personality_param = self.params.get("LongitudinalPersonality", return_default=True)
     self.navigation_enabled = self.params.get_bool("NavigationEnabled")

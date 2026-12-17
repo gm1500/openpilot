@@ -27,7 +27,7 @@ class GapLaneGesture:
     return 0. if self.started is None else max(0., min(1., (now - self.started) / HOLD_SECONDS))
 
   def advance(self, now):
-    if self.started is not None and not self.held and now - self.started >= HOLD_SECONDS:
+    if self.started is not None and not self.held and now >= self.started + HOLD_SECONDS:
       self.held = True
       return 'hold'
     return None
