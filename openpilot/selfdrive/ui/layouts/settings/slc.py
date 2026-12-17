@@ -53,7 +53,7 @@ class SLCLayout(Widget):
     self.status = {}
     self.last_refresh = 0.
     self.enable = toggle_item('Speed Limit Control',
-      'Cap your cruise setting at the mapped speed limit plus your offset. If map data drops out, the current target stays in effect. ' +
+      'Use the mapped limit plus your offset. A higher manual SET holds until the limit changes. ' +
       'Tap the speed sign on the driving screen to switch this setting on or off.',
       initial_state=self.params.get('MapCruiseEnabled', return_default=True),
       callback=lambda value: self.params.put_bool('MapCruiseEnabled', value, block=True))
@@ -75,7 +75,7 @@ class SLCLayout(Widget):
         [lambda: 'km/h' if self.params.get_bool('IsMetric') else 'mph', 'Percent']),
         description='Choose a fixed speed offset or a percentage of the posted limit.'),
       ListItem('Speed offset', action_item=OffsetButtons(self.params),
-        description='Adjust in steps of 5, from -30 to +30. Zero uses the posted limit. The offset changes the cap ' +
+        description='Adjust in steps of 5, from -30 to +30. Zero uses the posted limit. The offset changes the automatic target ' +
                     'and leaves the posted speed on the sign unchanged.'),
       ListItem('Map area', action_item=self.region_buttons),
       text_item('Selected area', self.selected_label),

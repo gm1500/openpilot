@@ -73,24 +73,44 @@ class TestMapCruise(unittest.TestCase):
       self.assertEqual(self.helper.map_cruise.target_kph, limit)
       self.assertEqual(self.helper.map_cruise.state(True), 'active')
 
-  def test_cap_on_set_and_resume_and_no_map_engagement(self):
-    for button in (ButtonType.decelCruise, ButtonType.resumeCruise):
-      with self.subTest(button=button):
-        self.cs.vEgo = 130/3.6
-        self.helper.initialize_v_cruise(self.cs, 120)
-        self.enabled = False
-        self.limit = 70.
-        self.tick(button, True)
-        self.assertEqual(self.helper.map_cruise.state(False), 'armed')
-        self.enabled = True
-        self.tick(button, False)
-        self.helper.initialize_v_cruise(self.cs, 120)
-        self.assertEqual(self.helper.v_cruise_kph, 70)
-        self.assertEqual(self.helper.v_cruise_cluster_kph, 70)
-        self.limit = None
+  def engage(self, speed, initial=120, button=ButtonType.decelCruise):
+    self.cs.vEgo = speed / 3.6
+    self.enabled = False
+    self.tick(button, True)
+    self.tick(button, False)
+    self.helper.initialize_v_cruise(self.cs, initial)
+    self.enabled = True
+    self.tick(ticks=5)
+
+  def test_set_captures_current_speed_above_the_applicable_maximum(self):
+    for limit, speed, expected in [(100, 130, 130), (100, 110, 110), (100, 90, 100), (130, 125, 125),
+                                   (130, 80, 120), (None, 130, 130), (None, 85, 120), (110, 160, 145)]:
+      with self.subTest(limit=limit, speed=speed):
+        self.limit = limit
+        self.engage(speed)
+        self.assertEqual(self.helper.v_cruise_kph, expected)
+        self.assertEqual(self.helper.v_cruise_cluster_kph, expected)
+        self.cs.vEgo = 140 / 3.6
         self.tick()
-        self.helper.initialize_v_cruise(self.cs, 120)
-        self.assertEqual(self.helper.v_cruise_kph, 130)
+        self.assertEqual(self.helper.v_cruise_kph, expected)  # never chase speed drift
+
+  def test_resume_does_not_convert_speed_drift_into_a_higher_set(self):
+    self.limit = 100
+    self.engage(130)
+    self.assertEqual(self.helper.map_cruise.state(True), 'paused')
+    self.limit = 70
+    self.engage(135, button=ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 70)
+    self.assertEqual(self.helper.map_cruise.state(True), 'active')
+
+  def test_capture_ends_at_a_new_limit_and_does_not_revive(self):
+    self.limit = 100
+    self.engage(130)
+    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
+    for limit, expected in [(None, 130), (100, 130), (90, 90), (100, 100), (140, 130)]:
+      self.limit = limit
+      self.tick()
+      self.assertEqual(self.helper.v_cruise_kph, expected)
 
   def test_resume_uses_previous_applied_speed_with_a_higher_limit(self):
     self.helper.initialize_v_cruise(self.cs, 120)
@@ -156,12 +176,53 @@ class TestMapCruise(unittest.TestCase):
     self.assertEqual(self.helper.v_cruise_kph, 99 + IMPERIAL_INCREMENT)
     self.limit = 80
     self.tick()
-    for _ in range(4):
+    for n in range(1, 5):
       self.tap(ButtonType.accelCruise)
-      self.assertEqual(self.helper.v_cruise_kph, 80)
+      self.assertEqual(self.helper.v_cruise_kph, 80 + n * IMPERIAL_INCREMENT)
+      self.assertEqual(self.helper.map_cruise.state(True), 'paused')
     self.limit = 120
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 80)
+    self.assertEqual(self.helper.v_cruise_kph, 86.4)
+
+  def test_tap_back_to_the_target_clears_override_and_replaces_hidden_maximum(self):
+    self.limit = 100
+    self.engage(85)
+    self.tap(ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 101)
+    self.assertIs(self.helper.map_cruise.driver_speed_override, True)
+    self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 100)
+    self.assertIs(self.helper.map_cruise.driver_speed_override, False)
+    self.limit = 120
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 100)
+
+  def test_new_lower_limit_after_dropout_wins_and_toggle_resets_override(self):
+    self.limit = 100
+    self.engage(85)
+    self.limit = None
+    self.tap(ButtonType.accelCruise)
+    self.limit = 70
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 70)
+    self.tap(ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 71)
+    self.toggle = False
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 71)
+    self.toggle = True
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 70)
+
+  def test_button_release_cannot_override_a_simultaneous_unseen_lower_limit(self):
+    self.limit = 100
+    self.engage(80)
+    self.tick(ButtonType.decelCruise, True)
+    self.limit = 70
+    self.tick(ButtonType.decelCruise, False)
+    self.assertEqual(self.helper.v_cruise_kph, 70)
+    self.tap(ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 71)
 
   def test_no_map_adjustment_becomes_new_driver_maximum(self):
     self.helper.initialize_v_cruise(self.cs, 130)
@@ -172,21 +233,25 @@ class TestMapCruise(unittest.TestCase):
     self.tick()
     self.assertEqual(self.helper.v_cruise_kph, 49)
 
-  def test_long_button_hold_and_pedal_cannot_bypass_a_lower_limit(self):
+  def test_long_button_hold_and_explicit_set_with_pedal(self):
     self.helper.initialize_v_cruise(self.cs, 130)
     self.limit = 120
     self.tick(ButtonType.accelCruise, True)
     self.limit = 90
     self.tick(ticks=104)
-    self.assertEqual(self.helper.v_cruise_kph, 90)
+    self.assertEqual(self.helper.v_cruise_kph, 100)  # two five-km/h steps from 90
     self.tick(ButtonType.accelCruise, False)
+    self.assertEqual(self.helper.v_cruise_kph, 100)
     self.cs.gasPressed = True
     self.cs.vEgo = 135/3.6
     self.limit = 70
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 70)  # gas alone cannot select a speed
     self.tap(ButtonType.decelCruise)
     self.cs.gasPressed = False
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 70)
+    self.assertEqual(self.helper.v_cruise_kph, 135)
+    self.assertEqual(self.helper.map_cruise.state(True), 'paused')
 
   def test_green_pulse_settles_and_does_not_restart_with_speed_drift(self):
     self.helper.initialize_v_cruise(self.cs, 130)

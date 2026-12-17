@@ -1,10 +1,8 @@
 """Bound the native planner's cruise input without changing the driving mode.
 
-SET and RES use the stock cruise helper. A live map can reduce that speed
-or restore it as far as the driver's request when the current limit rises.
-A preview can only lower the applied speed. Missing data keeps the visible SET
-until a fresh match or button adjustment. Disabling SLC drops any higher
-stored request and gives manual control back at the visible speed.
+Automatic adjustments follow the map up to the driver's request. An explicit
+higher SET takes priority for this limit, including brief losses of map data.
+A new limit restores automatic control. Previews never raise the applied speed.
 """
 import math
 from dataclasses import dataclass
@@ -99,6 +97,8 @@ class MapCruise:
     self.adjusting_kph: float | None = None
     self._settled_since: float | None = None
     self._driver_set: float | None = None
+    self._last_target_kph: float | None = None
+    self._above_limit = False
     self._last_fix = 0.
     self._now = 0.
 
@@ -125,22 +125,34 @@ class MapCruise:
 
   def reset(self):
     self._driver_set = self.adjusting_kph = self._settled_since = None
+    self._last_target_kph = None
+    self._above_limit = False
 
   def limit(self, set_kph: float, CS, *, adjusted: bool = False, held: bool = False) -> float:
-    """Use stock SET/RES and button increments, with one cap on the resulting speed."""
+    """Apply a fresh limit unless the driver selected a higher speed for it."""
     if not self.enabled:
       self.reset()
       return set_kph
     target = self.target_kph
+    # A dropout is not a speed-zone change. Keep the most recent target so
+    # button presses during the gap survive the return of that same limit.
+    changed = target is not None and self._last_target_kph is not None and target != self._last_target_kph
+    if changed:
+      self._above_limit = False
+    if target is not None:
+      self._last_target_kph = target
     if adjusted or self._driver_set is None:
-      # An adjustment starts at the visible speed. Do not accumulate invisible
-      # + presses behind a cap that might disappear at a later speed change.
-      self._driver_set = min(set_kph, target) if adjusted and target is not None else set_kph
+      self._driver_set = float(set_kph)
+    # A button edge computed against the previous SET must not override
+    # a new restriction appearing on that same frame.
+    if adjusted and not changed:
+      limit = self._last_target_kph
+      self._above_limit = limit is not None and self._driver_set > limit
 
     # A missing/stale limit leaves SET exactly where the driver last saw it.
     # Only a fresh current match may restore a previously limited driver SET.
     intervention = CS.gasPressed or CS.brakePressed or held or bool(CS.buttonEvents)
-    result = set_kph if target is None else min(self._driver_set, target)
+    result = set_kph if target is None or self._above_limit else min(self._driver_set, target)
     if self.preview_speed_ms is not None or intervention:
       result = min(result, set_kph)
 
@@ -162,7 +174,8 @@ class MapCruise:
 
   @property
   def driver_speed_override(self) -> bool:
-    return self._driver_set is not None and self.target_kph is not None and self._driver_set < self.target_kph
+    return bool(self._above_limit or
+                (self._driver_set is not None and self.target_kph is not None and self._driver_set < self.target_kph))
 
   def state(self, engaged: bool) -> str:
     if not self.supported:
@@ -171,4 +184,6 @@ class MapCruise:
       return 'off'
     if self.target_kph is None:
       return 'waiting'
+    if engaged and self._above_limit:
+      return 'paused'
     return 'active' if engaged else 'armed'
