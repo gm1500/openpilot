@@ -11,8 +11,11 @@ if ! flock -n 9; then
 fi
 exec > >(tee -a /data/slc-update.log) 2>&1
 target="${1:-sierra-plus}"
+if [[ -z "${1:-}" && "$(git branch --show-current)" == "sierra-plus-154" ]]; then
+  target="sierra-plus-154"
+fi
 case "$target" in
-  sierra-plus) ;;
+  sierra-plus|sierra-plus-154) ;;
   *) echo "[ERROR] Unsupported update branch: $target" >&2; exit 1 ;;
 esac
 echo "[START] $(date -Is) - SLC update on $target"
@@ -152,13 +155,17 @@ check_parked
 echo "[BUILD] Rebuilding the native parameter registry..."
 CCACHE_DISABLE=1 python -m SCons --cache-disable -j2 openpilot/common/libparams_c.so
 test -s openpilot/common/libparams_c.so
-python - <<'PY'
+python - "$target" <<'PY'
+import sys
 from openpilot.common.params import Params
 p = Params()
-for key in ('SlcOffsetType', 'SlcOffsetValue', 'SlcAdvancedSpeedLimit', 'InitialCruiseSpeedKph',
+if sys.argv[1] == 'sierra-plus-154':
+  for key in ('LanePolicyEnabled', 'NudgelessLaneChange', 'AolNudgelessLaneChange'):
+    p.check_key(key)
+for key in ('MapCruiseEnabled', 'SlcOffsetType', 'SlcOffsetValue', 'SlcAdvancedSpeedLimit', 'InitialCruiseSpeedKph',
             'OfflineMapRegion', 'OfflineMapRequest', 'OfflineMapStatus', 'OfflineMapUpdateSchedule', 'OfflineMapUpdateWeekday'):
   p.check_key(key)
-print('[BUILD] All SLC parameter keys verified.')
+print('[BUILD] Parameter keys verified.')
 PY
 
 if [[ -f /AGNOS ]]; then

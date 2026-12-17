@@ -132,7 +132,7 @@ def test_update_failure_never_reboots(updater, stage):
 
 
 @pytest.mark.parametrize('current_os,enabled', [('19.9', '0'), ('19.8', '1')])
-@pytest.mark.parametrize('branch', ['sierra-plus', 'batmobile', 'sentry-session-routes-poc'])
+@pytest.mark.parametrize('branch', ['sierra-plus-154', 'sierra-plus', 'batmobile', 'sentry-session-routes-poc'])
 def test_success_builds_before_os_swap_and_reboot(updater, current_os, enabled, branch):
   run, root = updater
   (root/'VERSION').write_text(current_os+'\n')

@@ -147,9 +147,11 @@ state.write_text(json.dumps(packages))
   return run
 
 
-def test_healthy_dependencies_are_verified_without_installing(updater):
-  result, calls = updater(healthy=True)
+@pytest.mark.parametrize('branch', ['sierra-plus', 'sierra-plus-154'])
+def test_healthy_dependencies_are_verified_without_installing(updater, branch):
+  result, calls = updater(branch, healthy=True)
   assert result.returncode == 0, result.stdout + result.stderr
+  assert ['git', 'fetch', '--no-tags', 'origin', f'refs/heads/{branch}:refs/remotes/origin/{branch}'] in calls
   assert not any(call[0] == 'install' for call in calls)
   assert ['timezone', 53.5461, -113.4938] in calls
   assert calls[-2:] == [['sync'], ['sudo', 'reboot']]

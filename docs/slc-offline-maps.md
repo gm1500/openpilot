@@ -1,16 +1,16 @@
 # Speed Limit Control and offline maps
 
-## How the cap works
+## How SET and the map work together
 
-On `sierra-plus`, the native openpilot 1.0 planner receives the lower of the driver's cruise request and a valid mapped speed plus the selected offset. E2E, lead handling, curve speed and the cruise controller still choose the acceleration. The cruise setting limits the target. Actual road speed can overshoot during a change or on a hill.
+Automatic SLC follows the mapped limit plus your offset, up to your requested cruise speed. With an initial maximum of 120 km/h and no offset, entering a 100 zone lowers SET to 100. A later 110 zone restores 110. A 130 zone restores at most 120.
 
-For example, with a 120 km/h cruise request and no offset, a 100 km/h zone lowers the displayed SET to 100. A later 110 km/h zone restores 110. A 130 km/h zone restores at most 120. A manual change starts from the displayed number and replaces the earlier request. If a driver selects 95 in a 100 zone, higher limits cannot lift that 95 setting.
+- **SET at engagement** uses your current speed if it is higher than the current-road target or the initial maximum. For example, at 125 km/h with a 100 map limit and a 120 initial maximum, SET captures 125. If a lower preview is already showing, SET captures your speed above both that preview and the initial maximum. Otherwise the lower preview applies. The hard maximum remains 145 km/h.
+- **Manual adjustment** starts from the displayed number. A tap changes one display unit. Holding steps to five-unit marks. Selecting 110 in a 100 zone shows **MAP HOLD** and keeps 110 while that target remains. Selecting 95 in that zone makes 95 the new ceiling. While accelerating with the pedal, pressing SET/− can capture the higher vehicle speed. Speed drift alone never updates SET.
+- **Missing map data** holds the displayed SET. If the same target returns after a dropout, a manual adjustment made during the gap still applies. A different target, including a new lower preview, restores automatic limits. When no target has yet been seen, the first valid match applies.
+- **RES** recalls the previous applied SET, subject to the current map target. Disengaging or switching SLC off clears the temporary override. Switching SLC off leaves the visible SET in place and drops any higher stored request.
+- **On screen** the sign shows the limit before the offset and the number below it shows SET. A matched advisory can supply a target when no legal speed is available. Tap the sign to toggle SLC. The green pulse ends when speed settles or the driver intervenes.
 
-- SET and RES follow the standard cruise helper. Fresh map data caps the first engaged frame.
-- A missing or stale map holds the last displayed SET. A fresh current-road match can restore the previous request while SLC remains enabled.
-- Turning off SLC releases control at the displayed speed and clears the previous higher request. The setting persists across drives.
-- The sign shows the speed before any offset. A matched advisory can supply a target when no legal speed is available. The applied SET appears below the sign.
-- Tap the sign to toggle SLC. Tap the current speed to hide or restore it. The green pulse indicates an adjustment, and stops when speed settles or the driver intervenes.
+The native planner still handles braking, following traffic and curve speed. Actual road speed can overshoot during a change or on a hill.
 
 ## Settings on the comma 3X
 
@@ -90,7 +90,7 @@ Regional packages use the public `map-data.pfeifer.dev` service used by the upst
 
 ## Install / update
 
-Run while parked with stable power. The helper updates `sierra-plus`, updates submodules and LFS assets, verifies or repairs the pinned geographic-timezone dependencies, rebuilds the native parameter registry without build-cache reuse, verifies the new keys, checks the branch's AGNOS requirement, and reboots only after success. It never changes Sentry enable or shutdown preferences and never deletes footage or installed maps. It refuses tracked local changes or a pending shutdown.
+Run while parked with stable power. The helper updates `sierra-plus-154`, updates submodules and LFS assets, verifies or repairs the pinned geographic-timezone dependencies, rebuilds the native parameter registry without build-cache reuse, verifies the new keys, checks the branch's AGNOS requirement, and reboots only after success. It never changes Sentry enable or shutdown preferences and never deletes footage or installed maps. It refuses tracked local changes or a pending shutdown.
 
 AGNOS does not install new Python packages during an ordinary branch refresh.
 The parked helper checks `timezonefinder==8.2.0` and `tzdata==2026.6`, a real
@@ -105,9 +105,9 @@ use the normal branch updater to receive a consolidated history first.
 
 ```sh
 cd /data/openpilot &&
-git fetch origin sierra-plus &&
+git fetch origin sierra-plus-154 &&
 git show FETCH_HEAD:tools/slc_update.sh > /tmp/slc-update.sh &&
-tmux new-session -s slc-update bash -ic 'bash /tmp/slc-update.sh sierra-plus; exec bash'
+tmux new-session -s slc-update bash -ic 'bash /tmp/slc-update.sh sierra-plus-154; exec bash'
 ```
 
 If SSH disconnects during the build, reconnect with `tmux attach -t slc-update`. The log is `/data/slc-update.log`. A successful reboot ends the SSH/tmux session. The native rebuild is required for these new settings; rebooting an unrecompiled old registry is insufficient.

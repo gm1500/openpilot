@@ -22,8 +22,8 @@ exec > >(tee -a /data/sentry-update.log) 2>&1
 echo "[START] $(date -Is) — update log: /data/sentry-update.log"
 
 branch="$(git symbolic-ref --quiet --short HEAD)"
-if [[ "$branch" != "sierra-plus" && "$branch" != "batmobile" && "$branch" != "sentry-session-routes-poc" ]]; then
-  echo "[ERROR] This updater requires sierra-plus, batmobile or sentry-session-routes-poc; current branch: $branch" >&2
+if [[ "$branch" != "sierra-plus-154" && "$branch" != "sierra-plus" && "$branch" != "batmobile" && "$branch" != "sentry-session-routes-poc" ]]; then
+  echo "[ERROR] This updater requires sierra-plus-154, sierra-plus, batmobile or sentry-session-routes-poc; current branch: $branch" >&2
   exit 1
 fi
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
