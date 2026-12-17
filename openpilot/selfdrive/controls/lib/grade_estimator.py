@@ -2,7 +2,7 @@
 
 The force-minus-wheel observation contains an unknown constant sensor/mounting
 bias. It is never zeroed by learning a cruising average and is not absolute road
-grade. The caller captures a reference and applies only changes from it. Gyro
+grade. The caller subtracts a fixed offset from the smoothed estimate. Gyro
 prediction improves short-term tracking; it does not identify suspension pitch.
 """
 from dataclasses import dataclass
@@ -40,7 +40,7 @@ class GradeEstimate:
   @property
   def retain_on_loss(self) -> bool:
     # Restarting qualification does not change the observation's coordinates.
-    # The caller keeps the reference and tracks transferred force until recovery.
+    # The caller tracks transferred force until recovery.
     return self.reason in ("stale_accel", "stale_gyro", "stale_car", "stale_pose", "low_speed",
                            "observation_outlier", "body_motion_transient", "qualifying")
 
@@ -50,8 +50,8 @@ class GradeEstimator:
   MAX_OBSERVATION = 2.0  # m/s²; includes the unknown constant offset
   MAX_WHEEL_ACCEL = 3.0
   MAX_PITCH_RATE = 0.1  # rad/s; substantial body motion is not useful terrain evidence
-  OUTLIER_BRIDGE_TIME = 0.1  # brief vibration spikes cannot establish a new reference
-  # A qualified reference survives a short body-motion episode, including its
+  OUTLIER_BRIDGE_TIME = 0.1  # skip isolated vibration spikes
+  # A qualified epoch survives a short body-motion episode, including its
   # trailing force outliers. This covers a single impact, not sustained motion;
   # the full ordinary qualification must then complete before estimates are valid.
   BODY_TRANSIENT_TIME = 0.25
@@ -82,16 +82,16 @@ class GradeEstimator:
     self._body_gyro_time: float | None = None
     self.estimate = GradeEstimate()
 
-  def _reset(self, *, preserve_reference: bool = False):
-    if preserve_reference and self._body_transient_since is not None:
+  def _reset(self, *, preserve_epoch: bool = False):
+    if preserve_epoch and self._body_transient_since is not None:
       # Qualification resets must not discard sensor ordering within an episode.
       if self._last_accel_time is not None:
         self._body_accel_time = max(self._body_accel_time or self._last_accel_time, self._last_accel_time)
       if self._last_gyro_time is not None:
         self._body_gyro_time = max(self._body_gyro_time or self._last_gyro_time, self._last_gyro_time)
-    if not preserve_reference:
-      # The mount anchor survives soft resets, so a hard fault still invalidates
-      # the caller's reference even after filter history/readiness were cleared.
+    if not preserve_epoch:
+      # The mount anchor survives soft resets, so a later hard fault still
+      # signals the controller to drain force from the previous epoch.
       if self._sample_count or self._ready or self._mount_pitch is not None:
         self._epoch += 1
       self._mount_pitch = None
@@ -117,7 +117,7 @@ class GradeEstimator:
 
     # Reject the entire observation and require fresh continuous qualification.
     # The episode deadline survives clean samples and qualification restarts.
-    self._reset(preserve_reference=True)
+    self._reset(preserve_epoch=True)
     # A later gyro publication cannot rehabilitate the accelerometer sample
     # rejected here. Recovery starts strictly after the rejected publication.
     self._body_accel_time = s.accel_time
@@ -139,7 +139,7 @@ class GradeEstimator:
     if self._invalid_since is None:
       self._invalid_since = now
     if not self._ready or now - self._invalid_since >= self.RESET_AFTER:
-      self._reset(preserve_reference=True)
+      self._reset(preserve_epoch=True)
     return self._result(False, reason)
 
   def update(self, s: GradeInputs) -> GradeEstimate:
@@ -185,7 +185,7 @@ class GradeEstimator:
           self._invalid_since = s.now
         if s.now - self._invalid_since <= self.OUTLIER_BRIDGE_TIME:
           # Skip isolated impacts without learning their value or refreshing the
-          # accepted sample age. Sustained bad evidence loses the reference.
+          # accepted sample age. Sustained outliers end the epoch.
           return self._result(False, "observation_outlier")
       return self._hard_invalid("observation_range")
 
@@ -205,11 +205,11 @@ class GradeEstimator:
     if self._last_accel_time is not None:
       gap = s.accel_time - self._last_accel_time
       # Restart filter qualification after unseen intervals, but keep the
-      # reference coordinates. Sparse publications cannot satisfy warmup.
+      # same epoch. Sparse publications cannot satisfy warmup.
       if gap >= self.RESET_AFTER or (not self._ready and gap > self.QUALIFY_MAX_GAP):
-        self._reset(preserve_reference=True)
+        self._reset(preserve_epoch=True)
     if self._invalid_since is not None and s.now - self._invalid_since >= self.RESET_AFTER:
-      self._reset(preserve_reference=True)
+      self._reset(preserve_epoch=True)
     self._invalid_since = None
     if self._mount_pitch is None:
       self._mount_pitch = s.mount_pitch

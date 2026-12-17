@@ -1,6 +1,6 @@
 # Sierra inertial hill-load compensation
 
-The Sierra/Silverado torque port compensates **changes** in hill load using raw
+The Sierra/Silverado torque port compensates hill load using raw
 accelerometer specific force, calibrated gyro pitch rate and wheel acceleration.
 It uses no positioning data, map elevation, model-path height or predicted model
 pitch. The stock planner, MPC, model processing and `LongControl` are unchanged.
@@ -9,65 +9,57 @@ pitch. The stock planner, MPC, model processing and `LongControl` are unchanged.
 ## Observation and reference
 
 The sensor adapter uses the same raw sensor-to-device axes as locationd, then
-rotates into the calibrated driving frame. The force observation is:
+rotates into the calibrated driving frame. The controller uses the following force balance.
 
 ```text
 observation = calibrated_raw_specific_force_x - wheel_acceleration
-relative_load = filtered_observation - reference_at_acquisition
-additional_torque = 2586 kg * 0.419 m * relative_load
+smoothed += dt / (0.5 + dt) * (qualified_estimate - smoothed)
+target_load = clip(smoothed - 0.32, -0.5, 0.5)
+additional_torque = 2586 kg * 0.419 m * blended_and_rate_limited_load
 ```
 
-This observation includes an unknown sensor/mount/body-pitch offset. It is not an
-absolute road-grade measurement. Existing `deviceMotion.accelerationDevice` is
-already gravity-separated, so it is not substituted for raw specific force.
-Gyro prediction tracks short-term changes; a 0.75-second complementary correction
-anchors it to the force-minus-wheel observation without learning away a sustained
-hill.
+The observation includes an offset from the sensor, mounting angle and body
+pitch. The estimator combines gyro prediction with a 0.75 s correction toward
+this observation. It uses raw specific force because
+`deviceMotion.accelerationDevice` already excludes gravity.
 
-First acquisition captures the current observation as a fixed reference, applies
-zero added force, and preserves the existing integral. It does not assume the
-current road is level. A later climb adds force relative to that reference; a
-descent removes force. Starting on a hill does not immediately apply its absolute
-gravity load. The existing controller handles the initial load. This avoids both
-a constant false hill force and double-counting load already held by the integral.
+The first qualified estimate seeds the 0.5 s smoothing filter. The reference
+stays at **+0.32 m/s²** across engagements, speed changes, sensor outages and
+restarts. The learner is off and no stored offset is read or written. For
+example, an initial sustained estimate of +0.52 m/s² contributes +0.20 m/s²
+after blending. The same estimate produces the same target after a restart.
+An existing PID integral can already include some hill load at acquisition.
+The blend limits how quickly correction enters. Only measured handoffs are
+debited from the integral.
 
 ## Qualification and faults
 
-The supported regime remains at least 25 m/s (90 km/h). Qualification requires two
-seconds of distinct continuous accelerometer observations, at least 40 samples,
-and gaps no larger than 100 ms. Inertial and wheel data must be fresh and finite;
-calibration and motion health must be valid. Repeated sensor messages never count
-as new samples. Calibration changes in any rotation axis require a new reference.
+The reference applies to the evaluated LSM6DS3TR-C and calibrated mount.
+Roll, pitch and yaw must each be within 0.005 rad of
+`(-0.0024, 0.1425, -0.0120)`. A mismatch disables the correction and requires
+fresh qualification after the profile matches again. The check cannot identify
+every change in sensor bias or suspension pitch. Revalidate the calibration
+after a remount, substantial load change or transfer to a different truck.
 
-The observation can include an offset and is bounded to +/-2 m/s^2. Only the
-relative correction is bounded to +/-0.5 m/s^2. A qualified isolated observation
-outlier is skipped for at most 100 ms without updating the filter or reference;
-sustained outliers are rejected. Applied ordinary force changes are limited to
-0.1 m/s^3. Availability blends over five seconds.
+Qualification requires at least 25 m/s (90 km/h) and two seconds of distinct
+continuous accelerometer observations, at least 40 samples and gaps no larger
+than 100 ms. Inertial and wheel data must be fresh and finite. Calibration
+and motion health must be valid. Repeated samples cannot advance qualification.
 
-An already qualified reference can also survive a brief body-motion episode,
-including trailing observation outliers, within a fixed 250 ms interval. Every
-rejected sample is discarded and the full two-second qualification restarts;
-the first recovery sample must be newer than the rejected publication. Clean
-samples between rejections do not extend the interval. Further body-motion or
-observation-range rejection beyond that interval, before successful
-requalification, invalidates the reference. Motion during initial startup also
-invalidates it. Sensor ordering and the calibration anchor remain
-checked throughout recovery. Hard sensor, time, calibration and permission
-faults still invalidate the reference immediately.
+Observations outside ±2 m/s² are rejected before smoothing. The estimator can
+bridge isolated outliers for up to 100 ms. A brief body-motion episode with
+trailing outliers has a fixed 250 ms recovery window and restarts qualification.
+The smoothing filter restarts after gaps. The applied correction blends over
+five seconds with a ±0.5 m/s² cap and an ordinary slew limit of 0.1 m/s³.
 
-Trusted sensor gaps and low-speed transitions can transfer existing force to the
-integral. After two seconds without usable observations, filter history and
-qualification restart, but the original reference and calibration anchor remain.
-Recovery uses that same reference and repays only the tracked credit; a speed
-threshold crossing cannot turn the feature's contribution into baseline integral.
-
-Hard faults invalidate the reference epoch and withdraw the feature-owned force
-before accepting a new reference, including faults during a long trusted outage.
-Rejected credit continues draining even below the speed gate. Pedal/ESP/CAN
-permission gates and the actuator speed/state gates can remove feedforward
-immediately. Off/stopping follows the stock reset behavior. Saturation can prevent
-an exact force-preserving handoff, so only the actual transfer is tracked.
+Trusted gaps and low-speed transitions can transfer existing force to the
+integral. After two seconds without usable observations, estimator history
+and qualification restart. Recovery repays only the tracked credit. A hard
+fault discards untrusted estimates and withdraws the corresponding force
+before accepting a fresh estimate. Rejected credit continues draining below
+the speed gate. Sensor profile, pedal, ESP, CAN and actuator permission gates
+can remove feedforward immediately. Off and stopping follow the stock reset
+behavior. Saturation can limit the transfer, so only the actual amount is tracked.
 
 ## Upstream compatibility
 
@@ -77,9 +69,6 @@ with filtered acceleration feedback and retains the stock state transitions,
 stopping ramp and single integrator. Turning off grade compensation leaves
 the truck's acceleration feedback active. Other vehicles use `LongControl`.
 
-The grade reference exists only in memory. Each new acquisition starts with
-zero relative correction. No learned offset is loaded or saved across drives.
-
 The GM controller checks the optional `CarControl.gradeCompensation` field
 before including it in the truck's wheel torque request. The coasting
 allowance tapers to zero over the first 1 km/h above the cruise setting.
@@ -88,46 +77,29 @@ longitudinal control flags in addition to the Silverado torque flag.
 
 ## Telemetry and validation
 
-`controlsState.gradeCompensation` logs filtered/raw observations, captured
-reference, estimate validity/readiness, qualification count, rejection reason,
-activation configuration, applied relative correction and integral transfer.
-`carControl.gradeCompensation.valid` authorizes the applied force including a
-bounded withdrawal; it is distinct from estimator validity.
-
-### Fixed-reference comparison
-
-When Sierra grade compensation is enabled, `controlsd` also logs a hypothetical
-correction in `controlsState.gradeCompensation`. The live controller continues
-to capture its own reference. The comparison has no connection to the PID,
-planner or actuator requests and saves no state across drives.
-
-Use rows with `shadowValid` set. Compare `shadowAccel` with `appliedAccel` at
-the same timestamp. The diagnostic smooths `estimateAccel` with a first-order
-filter (time constant 0.5 s, coefficient dt / (0.5 + dt)) and records the result
-as `shadowFilteredAccel`. It subtracts `shadowReferenceAccel` (+0.33 m/s²) and
-runs a separate copy of the five-second blend, 0.1 m/s³ slew limit and ±0.5 m/s²
-cap. This estimates the feedforward term alone, assuming unclipped transfers.
-It cannot predict the resulting speed or closed-loop integral response.
-
-The fixed offset comes from five drives on one truck. `shadowProfileValid`
-requires the LSM6DS3TR-C sensor and calibrated roll, pitch and yaw each within
-0.005 rad of the recorded mount profile. This checks plausibility only. Another
-truck, a different load or a remount can change the offset even if the check
-passes. Revalidate the offset in those cases.
-
-Logging a valid comparison requires an active live reference, grade permission,
-a qualified estimate and at least 90 km/h. The filter restarts after gaps.
-Trusted gaps keep the private limiter state while its blend decays. A new epoch,
-permission loss or profile mismatch clears the comparison. A diagnostic exception
-disables the comparison until the next process start. Older learner fields are
+`controlsState.gradeCompensation.referenceAccel` records the configured +0.32 m/s²
+even while inactive. Use `enabled`, `estimateValid`, `ready`, `reason`,
+`appliedAccel` and `integralTransfer` to distinguish activation from the
+configured offset. `carControl.gradeCompensation.valid` authorizes the applied
+force, including bounded withdrawal during a fault. Older learner fields are
 reserved for decoding historical logs.
 
-### Earlier validation
+### Diagnostic comparison
 
-Tests cover sensor axes and mounting rotation, acceleration subtraction, freshness,
-repeated samples, isolated/sustained outliers, calibration changes, slip, constant
-offset cancellation, persistent hills, initial integral overlap, handoffs, clipping
-and disabled parity. End-to-end tests use production KI and the real Sierra map.
+For samples with `shadowValid`, compare `shadowAccel` against `appliedAccel`.
+The independent comparison keeps the previous +0.33 m/s² offset and the same
+0.5 s smoothing, blend, slew limit and cap. It logs `shadowFilteredAccel`
+before subtraction and assumes unclipped transfers. It has no access to the
+PID or actuator commands. `shadowProfileValid` reports the shared mount and
+sensor check. A diagnostic exception disables only the comparison until the
+next process start.
+
+Tests cover initial hill engagement, filter response, persistent hills, driver
+override, sensor faults, speed transitions, clipped integral transfers and
+the Sierra gas and brake mapping. Recorded-input replay holds the observed
+vehicle response fixed. It cannot predict closed-loop speed or braking.
+
+### Earlier validation
 
 The following results describe earlier grade development, before the 1.0
 port. They do not validate the 1.0 planner or vehicle behaviour on this branch.

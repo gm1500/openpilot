@@ -181,7 +181,8 @@ class TestSierraLongControl(unittest.TestCase):
     output = self.settle(control, cs, target=-0.1, grade_enabled=False, grade_valid=True, grade_accel=0.8)
     self.assertAlmostEqual(output, -0.125)
     self.assertEqual(control.grade_accel, 0.0)
-    self.assertIsNone(control.grade_compensation.reference)
+    self.assertIsNone(control.grade_compensation.filtered_accel)
+    self.assertEqual(control.grade_compensation.reference, 0.32)
     self.assert_accounting(control, output)
 
   def test_below_feedback_speed_matches_grade_wrapper_through_stopping(self):
@@ -203,8 +204,8 @@ class TestSierraLongControl(unittest.TestCase):
     for sign in (-1.0, 1.0):
       with self.subTest(sign=sign):
         control, cs = self.control(0.05)
-        for observation in (0.4, 0.4 + sign * 0.2):
-          for _ in range(600):
+        for observation in (0.32, 0.32 + sign * 0.2):
+          for _ in range(1000):
             self.tick(control, cs, grade_enabled=True, grade_valid=True, grade_accel=observation)
         control.pid.i = sign * 0.1
         for _ in range(600):
@@ -224,7 +225,7 @@ class TestSierraLongControl(unittest.TestCase):
 
         cs.aEgo = 0.0
         for _ in range(600):
-          output = self.tick(control, cs, grade_enabled=True, grade_valid=True, grade_accel=0.4 - sign * 0.1)
+          output = self.tick(control, cs, grade_enabled=True, grade_valid=True, grade_accel=0.32 - sign * 0.1)
         self.assertAlmostEqual(control.pid.i, sign * 0.1)
         self.assertAlmostEqual(control.grade_accel, -sign * 0.1)
         self.assertAlmostEqual(control.grade_compensation.integral_credit, 0.0)
@@ -232,10 +233,10 @@ class TestSierraLongControl(unittest.TestCase):
 
   def test_stopping_reset_and_reengagement_leave_no_feedback_or_grade_carryover(self):
     control, cs = self.control(0.05)
-    for observation in (0.4, 0.6):
+    for observation in (0.32, 0.52):
       for _ in range(600):
         self.tick(control, cs, grade_enabled=True, grade_valid=True, grade_accel=observation)
-    self.tick(control, cs, target=0.2, grade_enabled=True, grade_valid=True, grade_accel=0.6)
+    self.tick(control, cs, target=0.2, grade_enabled=True, grade_valid=True, grade_accel=0.52)
     self.assertGreater(control.pid.p, 0.0)
     self.assertGreater(control.grade_accel, 0.0)
     output = self.tick(control, cs, stop=True)
@@ -245,7 +246,8 @@ class TestSierraLongControl(unittest.TestCase):
     self.assertEqual(control.pid.i, 0.0)
     self.assertEqual(control.pid._filtered_p, 0.0)
     self.assertEqual(control.grade_accel, 0.0)
-    self.assertIsNone(control.grade_compensation.reference)
+    self.assertIsNone(control.grade_compensation.filtered_accel)
+    self.assertEqual(control.grade_compensation.reference, 0.32)
     self.assertFalse(control.pid.feedback_enabled)
 
     self.assertEqual(self.tick(control, cs, active=False), 0.0)
@@ -253,8 +255,9 @@ class TestSierraLongControl(unittest.TestCase):
     output = self.tick(control, cs, grade_enabled=True, grade_valid=True, grade_accel=0.9)
     self.assertEqual(control.long_control_state, LongCtrlState.pid)
     self.assertEqual(output, 0.0)
-    self.assertEqual(control.grade_accel, 0.0)
-    self.assertAlmostEqual(control.grade_compensation.reference, 0.9)
+    self.assertAlmostEqual(control.grade_accel, 0.001 * 0.002)
+    self.assertAlmostEqual(control.grade_compensation.filtered_accel, 0.9)
+    self.assertEqual(control.grade_compensation.reference, 0.32)
 
 
 if __name__ == '__main__':

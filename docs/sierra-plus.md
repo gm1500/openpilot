@@ -1,6 +1,6 @@
 # Sierra Plus
 
-This branch builds on the Silverado/Sierra tune in `sierra-1.0` at `cb1fa66`. The torque calibration, live grade compensation and diagnostic comparison are unchanged. The fixed grade reference is logged for comparison only. There is no persistent grade learner.
+This branch builds on the Silverado/Sierra tune in `sierra-1.0` at `cb1fa66`. [Highway grade compensation](sierra-grade-compensation.md) uses a fixed +0.32 m/s² reference and 0.5 s smoothing for the calibrated truck and mount. The learner stays off. The +0.33 m/s² comparison runs only in telemetry.
 
 ## What to expect
 

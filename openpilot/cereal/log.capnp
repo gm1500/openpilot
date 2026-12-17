@@ -893,7 +893,7 @@ struct ControlsState @0x97ff69c53601abf1 {
     estimateAccel @0 :Float32; # filtered force-minus-wheel observation, m/s^2, includes unknown reference offset
     estimateValid @1 :Bool;
     ready @2 :Bool;
-    referenceAccel @3 :Float32; # observation at acquisition; not assumed to be level ground
+    referenceAccel @3 :Float32; # fixed Sierra offset in m/s^2, captured at acquisition in older logs
     observationAccel @4 :Float32; # raw calibrated specific force minus wheel acceleration
     reason @5 :Text;
     sampleCount @6 :UInt32;

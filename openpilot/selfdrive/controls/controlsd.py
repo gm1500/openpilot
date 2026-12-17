@@ -142,12 +142,13 @@ class Controls:
     if self.grade_supported:
       now = time.monotonic()
       self.grade_estimate = self.grade_control.update(self.sm, self.calibrated_pose, self.pose_calibrator.calib_valid, now, CS)
-      grade_allowed = (self.grade_enabled and CS.canValid and not CS.vehicleSensorsInvalid and not CS.espActive and
+      grade_allowed = (self.grade_enabled and self.grade_control.profile_valid and
+                       CS.canValid and not CS.vehicleSensorsInvalid and not CS.espActive and
                        not CS.gasPressed and not CS.brakePressed and CS.gearShifter == car.CarState.GearShifter.drive)
       actuators.accel = float(self.LoC.update(CC.longActive, CS, long_plan.aTarget, long_plan.shouldStop, pid_accel_limits,
-                                            grade_enabled=grade_allowed, grade_valid=self.grade_estimate.valid,
+                                            grade_enabled=grade_allowed, grade_valid=self.grade_estimate.valid and self.grade_estimate.ready,
                                             grade_accel=self.grade_estimate.accel, grade_epoch=self.grade_estimate.epoch,
-                                            grade_retain_on_loss=self.grade_estimate.retain_on_loss))
+                                            grade_retain_on_loss=grade_allowed and self.grade_estimate.retain_on_loss))
       # Authorize the state which produced this command, including transitions,
       # whether or not the independent grade-compensation feature is enabled.
       actuators.longControlState = self.LoC.long_control_state
@@ -245,7 +246,7 @@ class Controls:
       cs.gradeCompensation.estimateAccel = float(estimate.accel)
       cs.gradeCompensation.estimateValid = estimate.valid
       cs.gradeCompensation.ready = estimate.ready
-      cs.gradeCompensation.referenceAccel = float(self.LoC.grade_compensation.reference or 0.0)
+      cs.gradeCompensation.referenceAccel = self.LoC.grade_compensation.reference
       cs.gradeCompensation.observationAccel = float(estimate.raw_accel)
       cs.gradeCompensation.reason = estimate.reason
       cs.gradeCompensation.sampleCount = estimate.sample_count
@@ -255,7 +256,7 @@ class Controls:
       if self.grade_shadow is not None:
         try:
           self.grade_shadow.publish(cs.gradeCompensation, estimate, speed=CS.vEgo,
-                                    active=CC.gradeCompensation.valid and self.LoC.grade_compensation.reference is not None,
+                                    active=CC.gradeCompensation.valid,
                                     calibration=self.sm['extrinsicsCalibration'], source=self.sm['accelerometer'].source)
         except Exception:
           # A diagnostic fault must never interrupt control or repeat at 100 Hz.

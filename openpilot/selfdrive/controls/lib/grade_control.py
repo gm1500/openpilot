@@ -7,10 +7,23 @@ from openpilot.common.transformations.orientation import rot_from_euler
 from openpilot.selfdrive.controls.lib.grade_estimator import GradeEstimator, GradeInputs
 
 
+SIERRA_MOUNT_RPY = (-0.0024, 0.1425, -0.0120)  # radians
+SIERRA_MOUNT_TOLERANCE = 0.005
+
+
+def matches_sierra_profile(calibration, source) -> bool:
+  """Both fixed offsets are specific to the evaluated truck's IMU and mount."""
+  rpy = calibration.rpyCalib
+  return (source == log.SensorEventData.SensorSource.lsm6ds3trc and
+          calibration.calStatus == log.ExtrinsicsCalibration.Status.calibrated and len(rpy) == 3 and
+          all(abs(x - anchor) <= SIERRA_MOUNT_TOLERANCE for x, anchor in zip(rpy, SIERRA_MOUNT_RPY, strict=True)))
+
+
 class GradeControl:
   """Align raw specific force and wheel acceleration for relative hill-load control."""
   def __init__(self):
     self.grade_estimator = GradeEstimator()
+    self.profile_valid = False
     self._calibration = None
     self._reference_calibration = None
     self._calib_from_device = np.eye(3)
@@ -19,9 +32,9 @@ class GradeControl:
     motion = sm['deviceMotion']
     calibration = sm['extrinsicsCalibration']
     sensor = sm['accelerometer']
+    self.profile_valid = matches_sierra_profile(calibration, sensor.source)
     rpy = tuple(calibration.rpyCalib)
-    calibration_ok = (calibration_valid and sm.valid['extrinsicsCalibration'] and
-                      len(rpy) == 3 and all(math.isfinite(x) for x in rpy) and
+    calibration_ok = (self.profile_valid and calibration_valid and sm.valid['extrinsicsCalibration'] and
                       0 <= now - sm.logMonoTime['extrinsicsCalibration'] * 1e-9 <= 5.0)
     calibration_changed = False
     if calibration_ok:
@@ -41,8 +54,7 @@ class GradeControl:
                   math.isfinite(gyro_std) and 0 <= gyro_std <= 0.05 and
                   CS.canValid and not CS.vehicleSensorsInvalid)
     specific_force = math.nan
-    imu_valid = (sm.valid['accelerometer'] and sensor.which() == 'acceleration' and
-                 sensor.source != log.SensorEventData.SensorSource.bmx055)
+    imu_valid = sm.valid['accelerometer'] and sensor.which() == 'acceleration' and self.profile_valid
     if imu_valid:
       raw = tuple(sensor.acceleration.v)
       imu_valid = len(raw) == 3 and all(math.isfinite(x) for x in raw)

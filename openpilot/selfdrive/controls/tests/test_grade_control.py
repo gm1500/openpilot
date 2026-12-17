@@ -31,7 +31,8 @@ class TestGradeControl(unittest.TestCase):
     motion.inputsOK = motion.posenetOK = motion.sensorsOK = True
     motion.angularVelocityDevice.valid = True
     motion.angularVelocityDevice.yStd = 0.002
-    self.sm['extrinsicsCalibration'].rpyCalib = [0.02, 0.14, -0.01]
+    self.sm['extrinsicsCalibration'].calStatus = 'calibrated'
+    self.sm['extrinsicsCalibration'].rpyCalib = [-0.0024, 0.1425, -0.012]
     sensor = self.sm['accelerometer']
     sensor.source = 'lsm6ds3trc'
     sensor.init('acceleration')
@@ -59,9 +60,9 @@ class TestGradeControl(unittest.TestCase):
     result = self.qualify()
     self.assertAlmostEqual(result.accel, 0.4, places=5)
     self.assertAlmostEqual(result.raw_accel, 0.4, places=5)
-    # An unknown constant observation offset is retained for the caller's reference.
+    # The estimator reports the observation before the fixed offset is subtracted.
     logged = log.ControlsState.new_message()
-    logged.gradeCompensation.referenceAccel = result.accel
+    logged.gradeCompensation.referenceAccel = 0.32
     logged.gradeCompensation.observationAccel = result.raw_accel
     self.assertAlmostEqual(logged.gradeCompensation.observationAccel, 0.4, places=5)
 
@@ -101,19 +102,34 @@ class TestGradeControl(unittest.TestCase):
       self.pose.angular_velocity.pitch_std = value
       self.assertFalse(self.sample().valid)
 
-  def test_cumulative_mount_yaw_change_reacquires_reference(self):
+  def test_mount_mismatch_rejects_force_and_requires_new_qualification(self):
     original = self.qualify()
-    self.sm['extrinsicsCalibration'].rpyCalib = [0.02, 0.14, -0.005]
+    self.assertTrue(self.control.profile_valid)
+    cal = self.sm['extrinsicsCalibration']
+    cal.rpyCalib = [-0.0024, 0.1425, -0.008]
     self.assertEqual(self.sample().epoch, original.epoch)
-    self.sm['extrinsicsCalibration'].rpyCalib = [0.02, 0.14, 0.005]
-    changed = self.sample()
+    cal.rpyCalib = [-0.0024, 0.1425, -0.006]
+    changed = self.sample(force=0.9)
+    self.assertFalse(self.control.profile_valid)
     self.assertFalse(changed.valid)
+    self.assertFalse(changed.retain_on_loss)
     self.assertGreater(changed.epoch, original.epoch)
+    cal.rpyCalib = [-0.0024, 0.1425, -0.012]
+    self.assertFalse(self.sample().valid)
+    self.assertAlmostEqual(self.qualify().accel, 0.4, places=5)
+
+  def test_uncalibrated_mount_never_qualifies(self):
+    self.sm['extrinsicsCalibration'].calStatus = 'recalibrating'
+    for _ in range(301):
+      self.assertFalse(self.sample().valid)
+      self.assertFalse(self.control.profile_valid)
 
   def test_other_imu_source_and_wrong_payload_reject(self):
     self.qualify()
-    self.sm['accelerometer'].source = 'bmx055'
-    self.assertFalse(self.sample().valid)
+    for source in ('bmx055', 'lsm6ds3'):
+      self.sm['accelerometer'].source = source
+      self.assertFalse(self.sample().valid)
+      self.assertFalse(self.control.profile_valid)
     self.sm['accelerometer'].source = 'lsm6ds3trc'
     self.sm['accelerometer'].init('gyroUncalibrated')
     self.assertFalse(self.sample(fresh=False).valid)

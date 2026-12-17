@@ -37,45 +37,45 @@ class TestGradeActuation(unittest.TestCase):
       result = self.step(observation, **kwargs)
     return result
 
-  def test_acquisition_preserves_existing_hill_and_baseline_integral(self):
-    self.step(0.6)
-    self.control.pid.i = 0.3
-    estimate, out = self.settle(0.6)
-    base = command(self.baseline_ci, 33., 0.3)
+  def test_acquisition_on_hill_adds_fixed_correction_and_preserves_existing_integral(self):
+    self.step(0.52)
+    self.control.pid.i = 0.1
+    estimate, out = self.settle(0.52)
+    base = command(self.baseline_ci, 33., 0.1, grade_accel=0.2, grade_valid=True)
     self.assertTrue(estimate.valid)
-    self.assertAlmostEqual(self.control.grade_accel, 0.0)
-    self.assertAlmostEqual(self.control.pid.i, 0.3)
+    self.assertAlmostEqual(self.control.grade_accel, 0.2)
+    self.assertAlmostEqual(self.control.pid.i, 0.1)
     self.assertEqual((out.gas, out.brake), (base.gas, base.brake))
 
-  def test_constant_sensor_bias_cancels_but_hill_changes_reach_mapping(self):
-    self.settle(0.4)
+  def test_fixed_offset_cancels_and_both_hill_directions_reach_mapping(self):
+    self.settle(0.32)
     base = command(self.baseline_ci, 33., 0.)
-    _, uphill = self.settle(0.6)
+    _, uphill = self.settle(0.52)
     self.assertAlmostEqual(uphill.gas - base.gas, 1083.534 * 0.2, delta=1.)
-    _, downhill = self.settle(0.2)
+    _, downhill = self.settle(0.12)
     self.assertAlmostEqual(downhill.gas - base.gas, -1083.534 * 0.2, delta=1.)
 
   def test_sustained_climb_is_not_learned_away(self):
-    self.settle(0.4)
-    self.settle(0.6)
+    self.settle(0.32)
+    self.settle(0.52)
     for _ in range(6000):
-      _, out = self.step(0.6)
+      _, out = self.step(0.52)
     self.assertAlmostEqual(self.control.grade_accel, 0.2, places=5)
     base = command(self.baseline_ci, 33., 0.)
     self.assertAlmostEqual(out.gas - base.gas, 1083.534 * 0.2, delta=1.)
 
   def test_acceleration_does_not_create_false_hill_force(self):
-    self.settle(0.4)
+    self.settle(0.32)
     self.cs.aEgo = 0.8
-    _, out = self.settle(0.4, target=0.8)
+    _, out = self.settle(0.32, target=0.8)
     base = command(self.baseline_ci, 33., 0.8)
     self.assertAlmostEqual(self.control.grade_accel, 0.0)
     self.assertEqual((out.gas, out.brake), (base.gas, base.brake))
 
   def test_downhill_change_uses_existing_friction_crossover(self):
     self.cs.aEgo = -0.35
-    self.settle(0.4, target=-0.35)
-    _, out = self.settle(0.1, target=-0.35)
+    self.settle(0.32, target=-0.35)
+    _, out = self.settle(0.02, target=-0.35)
     base = command(self.baseline_ci, 33., -0.35)
     self.assertEqual(base.brake, 0.)
     self.assertGreater(out.brake, 0.)
