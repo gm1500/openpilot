@@ -69,6 +69,12 @@ CURVE_REVERSAL_TIMES = (0.30, 0.05)         # s; POC, rounded to model frames
 TURN_THRESHOLD = 0.00015                    # 1/m, detect meaningful E2E direction changes
 TURN_RELEASE_TIME = 0.35                    # s
 MAX_CORRECTION = 0.00045                    # 1/m
+MIN_CENTERING_SPEED = 2.8                   # m/s, leave crawl and standstill to E2E
+LOW_SPEED_END = 16.0                        # m/s
+SHORT_FIT_START, SHORT_MIN_HORIZON = 3.0, 8.0  # m
+SHORT_MAX_LOOKAHEAD = 30.0                  # m
+LOW_SPEED_MAX_CORRECTION = 0.0020           # 1/m
+LOW_SPEED_MAX_LAT_ACCEL = 0.25              # m/s² of additional lateral acceleration
 ENGAGE_STEP, RELEASE_STEP = 0.00008, 0.00020 # 1/m per model frame
 CORRECTION_DEADBAND = 0.000012               # 1/m
 MAX_LANE_CHANGE_PROB = 0.10
@@ -127,11 +133,63 @@ def blend_path(center: np.ndarray, e2e: np.ndarray, x: np.ndarray) -> tuple[np.n
   return aligned + anchor_gain(x) * (center - aligned), float(heading)
 
 
+def correction_limit(speed: float) -> float:
+  if speed >= LOW_SPEED_END:
+    return MAX_CORRECTION
+  ramp = min((LOW_SPEED_END - speed) / 8., 1.)
+  return min(MAX_CORRECTION + (LOW_SPEED_MAX_CORRECTION - MAX_CORRECTION) * ramp,
+             LOW_SPEED_MAX_LAT_ACCEL / max(speed * speed, 1.))
+
+
+def short_fit_end(speed: float) -> float:
+  return min(SHORT_MAX_LOOKAHEAD, max(NEAR_FIT_END, 2. * speed))
+
+
+def near_line_stds(output: dict[str, np.ndarray]) -> np.ndarray:
+  stds = np.asarray(output.get('lane_lines_stds', []))
+  return stds[0, 1:3, 0, 0] if stds.shape == output['lane_lines'].shape else np.full(2, np.inf)
+
+
+def use_short_fit(output: dict[str, np.ndarray], speed: float) -> bool:
+  if speed >= LOW_SPEED_END:
+    return False
+  # Uncertain paint cannot unlock the shorter fit or higher limit. Keep the
+  # original fit if the plan and lane geometry still pass its normal checks.
+  stds = near_line_stds(output)
+  return bool(np.all((stds >= 0.) & (stds <= .30)))
+
+
+def short_anchor(plan_x: np.ndarray, plan_y: np.ndarray, center: np.ndarray, x: np.ndarray,
+                 speed: float) -> tuple[float, float, float]:
+  # A predicted stop behind a lead may leave repeated or reversing samples.
+  # Never sort the tail, interpolate through a gap, or extend the stopped path.
+  stopped = np.flatnonzero(np.diff(plan_x) <= 0.)
+  if stopped.size:
+    end = stopped[0] + 1
+    plan_x, plan_y = plan_x[:end], plan_y[:end]
+  if len(plan_x) < 4 or not np.isfinite(plan_x).all() or not np.isfinite(plan_y).all():
+    raise ValueError("invalid short E2E position path")
+  fit = (x >= SHORT_FIT_START) & (x <= min(short_fit_end(speed), plan_x[-1]))
+  fit_x = x[fit]
+  if len(fit_x) < 3 or fit_x[-1] < SHORT_MIN_HORIZON or plan_x[0] > fit_x[0]:
+    raise ValueError("short path lacks a shared lane horizon")
+  lookahead = min(max(2. * speed, SHORT_MIN_HORIZON), float(fit_x[-1]))
+  residual = center[fit] - np.interp(fit_x, plan_x, plan_y)
+  if not np.isfinite(residual).all():
+    raise ValueError("invalid short-path lane residual")
+  weights = np.exp(-0.5 * ((fit_x - lookahead) / max(3., lookahead * .30)) ** 2)
+  error = float(np.dot(weights, residual) / weights.sum())
+  limit = correction_limit(speed)
+  return float(np.clip(2. * error / lookahead ** 2, -limit, limit)), error, lookahead
+
+
 def anchor_correction(output: dict[str, np.ndarray], center: np.ndarray, x: np.ndarray, speed: float) -> tuple[float, float, float]:
   position = np.asarray(output['plan'][0, :, Plan.POSITION], dtype=np.float64)
   if position.ndim != 2 or position.shape[1] < 2:
     raise ValueError("E2E position path has an invalid shape")
   plan_x, plan_y = position[:, 0], position[:, 1]
+  if use_short_fit(output, speed):
+    return short_anchor(plan_x, plan_y, center, x, speed)
   valid = np.isfinite(plan_x) & np.isfinite(plan_y)
   plan_x, plan_y = plan_x[valid], plan_y[valid]
   if plan_x.shape[0] < 4 or np.any(np.diff(plan_x) <= 0.0):
@@ -256,11 +314,14 @@ class LanePolicy:
     """Return the center, corroborated pair status and strong-paint status."""
     left, right = output['lane_lines'][0, 1:3, :, 0].astype(np.float64)
     left_prob, right_prob = inner_probs(output)
-    fit = (x >= WIDTH_FIT_START) & (x <= WIDTH_FIT_END)
+    if use_short_fit(output, speed):
+      # Distant lane estimates beyond a stopped lead can diverge.
+      fit = (x >= SHORT_FIT_START) & (x <= short_fit_end(speed))
+    else:
+      fit = (x >= WIDTH_FIT_START) & (x <= WIDTH_FIT_END)
     if x.shape != left.shape or np.count_nonzero(fit) < 3:
       raise ValueError("lane-line horizon does not match ModelConstants.X_IDXS")
-    stds = np.asarray(output.get('lane_lines_stds', []))
-    near_stds = stds[0, 1:3, 0, 0] if stds.shape == output['lane_lines'].shape else np.full(2, np.inf)
+    near_stds = near_line_stds(output)
     precise = np.isfinite(near_stds) & (near_stds >= 0.) & (near_stds <= WIDTH_LEARN_STD)
     position = np.asarray(output['plan'][0, :, Plan.POSITION], dtype=float)
     plan_stds = np.asarray(output.get('plan_stds', []))
@@ -306,9 +367,8 @@ class LanePolicy:
       if not valid_width and self.active and strong:
         # A narrow estimate needs precise near-field paint and near-parallel
         # geometry across the current fit; no previous width is carried over.
-        if stds.shape == output['lane_lines'].shape:
-          if np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.0) & (near_stds <= NARROW_RETAIN_STD)):
-            _, valid_width = lane_width(left, right, fit, stable_narrow=True)
+        if np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.0) & (near_stds <= NARROW_RETAIN_STD)):
+          _, valid_width = lane_width(left, right, fit, stable_narrow=True)
       if (not valid_width and self.active and strong and trusted_width and self.geometry_consensus == 'all' and
           np.all(np.isfinite(near_stds)) and np.all((near_stds >= 0.) & (near_stds <= NARROW_RETAIN_STD))):
         # A precise, parallel estimate can straddle the 2.50 m threshold by a
@@ -499,6 +559,8 @@ class LanePolicy:
     try:
       if not all(math.isfinite(value) for value in (v_ego, e2e_curvature)):
         raise ValueError("non-finite speed or E2E curvature")
+      if v_ego < MIN_CENTERING_SPEED:
+        return self._fallback(e2e_curvature, "stock-e2e fallback: below centering speed")
       if frame_time is not None:
         if not math.isfinite(frame_time):
           raise ValueError("invalid lane frame time")
@@ -556,11 +618,17 @@ class LanePolicy:
       if guarded:
         rate, ready = geometric_rate, False
       correction += self.update_bias(offset, rate, correction, feedback_allowed and ready)
-      correction = float(np.clip(correction, -MAX_CORRECTION, MAX_CORRECTION))
+      # Only strong paired paint may use the additional low-speed authority.
+      limit = correction_limit(v_ego)
+      target_limit = limit if strong and use_short_fit(model_output, v_ego) else MAX_CORRECTION
+      correction = float(np.clip(correction, -target_limit, target_limit))
       # Smooth entry, with faster release when an old correction becomes stale.
       releasing = abs(correction) < abs(self.correction) or correction * self.correction < 0.0
       step = RELEASE_STEP if releasing else ENGAGE_STEP
       self.correction += float(np.clip(correction - self.correction, -step, step))
+      # A confidence dip releases the extra correction at the normal rate.
+      # The speed-dependent physical bound still applies on every frame.
+      self.correction = max(-limit, min(limit, self.correction))
       self._record(lookahead, error, e2e_curvature, offset, rate, geometric_rate, ready)
       self.error_logged = False
       self._mode("E2E path fit")

@@ -7,8 +7,8 @@ import pytest
 
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.lane_policy import (
-  ARM_TIME, CURVE_THRESHOLD, DT, ENGAGE_STEP, MAX_CORRECTION, LanePolicy,
-  anchor_correction, curve_reversal_frames, is_enabled,
+  ARM_TIME, CURVE_THRESHOLD, DT, ENGAGE_STEP, MAX_CORRECTION, RELEASE_STEP, LanePolicy,
+  anchor_correction, correction_limit, curve_reversal_frames, is_enabled,
 )
 
 
@@ -56,6 +56,143 @@ def test_centers_toward_painted_midpoint_with_bounded_entry(offset):
 def test_centered_lane_does_not_add_steering():
   policy = LanePolicy()
   assert step(policy, perception(0.), frames=100) == pytest.approx(0., abs=1e-12)
+
+
+@pytest.mark.parametrize('offset', [-.25, .25])
+@pytest.mark.parametrize('tail', ['stop', 'reverse', 'short'])
+def test_low_speed_uses_only_the_moving_plan_before_a_stop(offset, tail):
+  data = perception(offset, horizon=11.)
+  if tail != 'short':
+    data['plan'][0, :17, 0] = np.linspace(0., 11., 17)
+    data['plan'][0, 17:, 0] = 11. if tail == 'stop' else 10.
+    data['plan'][0, 17:, 1] = 10. * np.sign(offset)  # must not affect the midpoint
+  before = data['plan'].copy()
+  center = data['lane_lines'][0, 1:3, :, 0].mean(axis=0)
+  correction, error, lookahead = anchor_correction(data, center, np.array(ModelConstants.X_IDXS), 5.)
+  assert 8. <= lookahead <= 11.
+  assert error == pytest.approx(offset)
+  policy = LanePolicy()
+  assert step(policy, data, frames=round(ARM_TIME / DT) - 1, v_ego=5.) == 0.
+  assert step(policy, data, v_ego=5.) == pytest.approx(np.sign(offset) * ENGAGE_STEP)
+  assert step(policy, data, frames=40, v_ego=5.) == pytest.approx(correction)
+  assert correction == pytest.approx(np.sign(offset) * .002)
+  np.testing.assert_array_equal(data['plan'], before)
+
+
+@pytest.mark.parametrize('bad', ['short', 'late_start', 'early_stop', 'nan_x', 'nan_y', 'crawl', 'wide', 'std', 'weak'])
+def test_low_speed_requires_usable_path_and_paint(bad):
+  data = perception(horizon=11.)
+  if bad == 'short':
+    data = perception(horizon=7.9)
+  elif bad == 'late_start':
+    data['plan'][0, :, 0] += 5.
+  elif bad == 'early_stop':
+    data['plan'][0, 3, 0] = 0.
+  elif bad in ('nan_x', 'nan_y'):
+    data['plan'][0, 8, int(bad == 'nan_y')] = np.nan
+  elif bad == 'wide':
+    data['lane_lines'][0, 2, :, 0] += 2.
+  elif bad == 'std':
+    data['lane_lines_stds'][0, 1, 0, 0] = .31
+  elif bad == 'weak':
+    data['lane_lines_prob'][0, 3] = .60  # truncated horizon cannot establish three-way consensus
+  policy = LanePolicy()
+  assert step(policy, data, frames=40, v_ego=2.79 if bad == 'crawl' else 5., e2e_curvature=.001) == .001
+  assert not policy.active and policy.correction == 0.
+
+
+def test_stopped_lead_does_not_require_parallel_paint_at_55_m():
+  data = perception(horizon=12.)
+  x = np.asarray(ModelConstants.X_IDXS)
+  data['lane_lines'][0, 2, x > 30., 0] += 2.
+  policy = LanePolicy()
+  assert step(policy, data, frames=40, v_ego=5.) > 0.
+  data['lane_lines'][0, 2, x >= 9., 0] += 2.
+  assert step(policy, data, v_ego=5.) == 0.
+  assert not policy.active
+
+
+@pytest.mark.parametrize('reason', ['steering_pressed', 'blinkers_active', 'lane_change_active', 'crawl', 'inactive', 'too_short'])
+def test_immediate_release_of_short_path_correction(reason):
+  policy, data = LanePolicy(), perception(horizon=12.)
+  assert step(policy, data, frames=45, v_ego=6.) > MAX_CORRECTION
+  if reason == 'too_short':
+    data = perception(horizon=4.)
+  flags = {reason: True} if reason.endswith(('_pressed', '_active')) else {}
+  assert step(policy, data, v_ego=2. if reason == 'crawl' else 6., lateral_active=reason != 'inactive',
+              e2e_curvature=.0003, **flags) == .0003
+  assert policy.correction == 0.
+
+
+def test_short_path_limit_tracks_speed_and_does_not_expand_highway_authority():
+  policy, data = LanePolicy(), perception(.8)
+  assert step(policy, data, frames=50, v_ego=5.) == pytest.approx(.002)
+  for speed in np.linspace(5., 15.99, 120):
+    added = step(policy, data, v_ego=speed)
+    assert 0. < added <= correction_limit(speed) <= .002
+    assert added * speed**2 <= .25 + 1e-12
+  for speed in (16., 20., 28.):
+    assert correction_limit(speed) == MAX_CORRECTION
+    assert 0. < step(policy, data, v_ego=speed) <= MAX_CORRECTION
+    assert step(LanePolicy(), perception(horizon=11.), frames=40, v_ego=speed) == 0.
+
+
+def test_short_path_extra_authority_requires_strong_paired_paint():
+  data = perception(.25, probability=.8)
+  policy = LanePolicy()
+  assert 0. < step(policy, data, frames=60, v_ego=5.) <= MAX_CORRECTION
+  assert policy.active
+
+
+def test_low_speed_probability_dip_releases_extra_correction_gradually():
+  data, policy = perception(horizon=11.), LanePolicy()
+  initial = step(policy, data, frames=45, v_ego=5.)
+  data['lane_lines_prob'][0, 3] = .91
+  assert step(policy, data, v_ego=5.) == pytest.approx(initial - RELEASE_STEP)
+  assert step(policy, data, frames=15, v_ego=5.) == pytest.approx(MAX_CORRECTION)
+
+
+def test_uncertain_near_paint_can_still_use_a_valid_normal_fit():
+  policy, data = LanePolicy(), perception(horizon=76.)
+  step(policy, data, frames=40, v_ego=16.)
+  data['lane_lines_stds'][0, 1, 0, 0] = .31
+  assert 0. < step(policy, data, v_ego=15.86) <= MAX_CORRECTION
+  assert policy.active
+  data['plan'][0, :, 0] *= .15  # cannot fall back to a short fit on this paint
+  assert step(policy, data, v_ego=15.86) == 0.
+  assert not policy.active
+
+
+def test_low_speed_fit_ignores_samples_beyond_checked_width():
+  # A 26 m stopping plan has no long-range consensus but does contain 22.7 m.
+  data = perception(offset=0., horizon=26.)
+  x = np.asarray(ModelConstants.X_IDXS)
+  data['lane_lines'][0, 2, x > 20., 0] += 1.
+  policy = LanePolicy()
+  assert step(policy, data, frames=40, v_ego=9.) == pytest.approx(0.)
+  assert policy.active
+
+
+@pytest.mark.parametrize('speed', [2.8, 5., 12., 15.99])
+def test_short_fit_tracks_the_existing_model_path_when_already_centered(speed):
+  data = perception(offset=0., horizon=18.)
+  x = np.asarray(ModelConstants.X_IDXS)
+  # A common nonzero heading is not a centering error.
+  data['plan'][0, :, 1] += .03 * data['plan'][0, :, 0]
+  data['lane_lines'][0, :, :, 0] += .03 * x
+  policy = LanePolicy()
+  assert step(policy, data, frames=50, v_ego=speed, e2e_curvature=-.003) == pytest.approx(-.003)
+  assert policy.active
+
+
+def test_speed_transition_cannot_exceed_normal_rates_on_a_continuing_path():
+  policy, data = LanePolicy(), perception(offset=.15)
+  previous = step(policy, data, frames=50, v_ego=16.)
+  for speed in (15.99, 15.95, 15.99, 16., 16.01, 15.98):
+    current = step(policy, data, v_ego=speed)
+    assert -RELEASE_STEP - 1e-12 <= current - previous <= ENGAGE_STEP + 1e-12
+    assert policy.active
+    previous = current
 
 
 @pytest.mark.parametrize('probability', [.60, .99])
