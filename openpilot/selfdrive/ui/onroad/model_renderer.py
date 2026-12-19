@@ -5,8 +5,11 @@ import raylib_nb as rl
 from dataclasses import dataclass, field
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
+from openpilot.selfdrive.ui.onroad.stop_bar import draw_stop_bar
 from openpilot.selfdrive.ui.onroad.overlay_style import (BOTTOM_FADE_FRACTION, ENTRY_FADE_FRACTION, PATH_END_FADE_FRACTION,
                                                        lane_policy_colors, nominal_lane_width)
+from openpilot.system.ui.lib.application import FontWeight, gui_app
 from openpilot.system.ui.lib.overlay import draw_overlay
 from openpilot.system.ui.lib.polygon import Gradient
 from openpilot.system.ui.widgets import Widget
@@ -46,6 +49,7 @@ class ModelRenderer(Widget):
     self._road_edge_stds = np.zeros(2, dtype=np.float32)
     self._lead_vehicles = [LeadVehicle(), LeadVehicle()]
     self._path_offset_z = HEIGHT_INIT[0]
+    self._model_stop = ModelStop()
 
     # Initialize ModelPoints objects
     self._path = ModelPoints()
@@ -74,6 +78,8 @@ class ModelRenderer(Widget):
 
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm
+
+    self._model_stop.update(sm, ui_state.started_frame, time.monotonic())
 
     # Check if data is up-to-date
     if not ui_state.received_since_started("extrinsicsCalibration") or not ui_state.received_since_started("modelV2"):
@@ -111,6 +117,10 @@ class ModelRenderer(Widget):
     # Draw elements
     self._draw_lane_lines()
     self._draw_path()
+
+    if self._model_stop.marker is not None:
+      draw_stop_bar(self._model_stop.marker, sm['carState'].vEgo, self._path_offset_z, self._project_point,
+                    rect, gui_app.font(FontWeight.BOLD), self._path.raw_points, self._path.projected_points)
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()
@@ -300,15 +310,21 @@ class ModelRenderer(Widget):
     indices = np.where(pos_x_array <= path_distance)[0]
     return indices[-1] if indices.size > 0 else 0
 
-  def _map_to_screen(self, in_x, in_y, in_z):
-    """Project a point in car space to screen space"""
+  def _project_point(self, in_x, in_y, in_z):
+    # The stop bar can dock at the bottom edge once its point leaves the viewport.
     input_pt = np.array([in_x, in_y, in_z])
     pt = self._car_space_transform @ input_pt
 
     if pt[2] <= 1e-6 or not np.all(np.isfinite(pt)):
       return None
 
-    x, y = pt[0] / pt[2], pt[1] / pt[2]
+    return pt[0] / pt[2], pt[1] / pt[2]
+
+  def _map_to_screen(self, in_x, in_y, in_z):
+    point = self._project_point(in_x, in_y, in_z)
+    if point is None:
+      return None
+    x, y = point
 
     clip = self._clip_region
     if not (clip.x <= x <= clip.x + clip.width and clip.y <= y <= clip.y + clip.height):

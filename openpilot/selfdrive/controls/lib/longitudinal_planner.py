@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
+import os
+import time
 import numpy as np
 
 import openpilot.cereal.messaging as messaging
+from opendbc.car.gm.values import CAR as GM_CAR
+from opendbc.car.structs import car
 from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
@@ -9,6 +13,8 @@ from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
+from openpilot.selfdrive.controls.lib.e2e_stop import E2EStopTarget
+from openpilot.selfdrive.controls.lib.lead_stop import get_lead_distance, get_lead_stop_distance
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, LongitudinalPlanSource
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
@@ -16,6 +22,7 @@ from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_
 from openpilot.selfdrive.car.cruise import V_CRUISE_MAX, V_CRUISE_UNSET
 from openpilot.common.swaglog import cloudlog
 
+REPLAY = "REPLAY" in os.environ
 J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
 J_CRUISE_BP = [0., 10.0, 25., 40.]
 A_CRUISE_MIN = -0.5
@@ -39,6 +46,8 @@ class LongitudinalPlanner:
     self.dt = dt
     self.accel_boost = AccelBoost()
     self.curve_speed = CurveSpeed(dt)
+    self.stop_enabled = CP.openpilotLongitudinalControl and CP.carFingerprint == GM_CAR.CHEVROLET_SILVERADO
+    self.stop_target = E2EStopTarget()
 
     self.v_desired_filter = FirstOrderFilter(init_v, 2.0, self.dt)
     self.a_cruise = init_a
@@ -80,10 +89,28 @@ class LongitudinalPlanner:
     # No change cost when user is controlling the speed, or when standstill
     prev_accel_constraint = not (reset_state or sm['carState'].standstill)
 
+    curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
+    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
+    output_should_stop_e2e = sm['modelV2'].action.shouldStop
+
+    if self.stop_enabled:
+      cs = sm['carState']
+      gear = car.CarState.GearShifter
+      eligible = (not reset_state and sm['selfdriveState'].enabled and sm['carControl'].longActive and
+                  cs.gearShifter in (gear.drive, gear.low, gear.sport) and cs.canValid and
+                  not (cs.gasPressed or cs.brakePressed or cs.regenBraking or cs.vehicleSensorsInvalid or cs.espActive) and
+                  sm.all_checks())
+      model_time = sm.logMonoTime['modelV2'] * 1e-9
+      self.stop_target.update(eligible=eligible, model=sm['modelV2'], now=model_time if REPLAY else time.monotonic(),
+                              model_time=model_time, v_ego=v_ego, e2e_accel=output_a_target_e2e, e2e_stop=output_should_stop_e2e,
+                              lead_stop_distance=get_lead_stop_distance(sm['radarState']),
+                              lead_distance=get_lead_distance(sm['radarState']))
+
     self.mpc.set_weights(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
       self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
-      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality)
+      self.mpc.update(sm['modelV2'], sm['radarState'], personality=personality,
+                      stop_distance=self.stop_target.virtual_distance)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
       self.mpc.update(None, sm['radarState'], personality=personality)
@@ -104,9 +131,6 @@ class LongitudinalPlanner:
     output_a_target_mpc = get_accel_from_plan(self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
                                               action_t=action_t)
     output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
-    curve_offset = self.curve_speed.update(sm['modelV2'], sm['vehicleParameters'].roll)
-    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
-    output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
     self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
@@ -118,7 +142,8 @@ class LongitudinalPlanner:
                   (output_a_target_e2e, LongitudinalPlanSource.e2e, output_should_stop_e2e)]
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
-    self.output_should_stop = any(should_stop for _, _, should_stop in candidates)
+    # A green endpoint constrains approach speed. Only the normal stop rules or a confirmed hold can enter stopping.
+    self.output_should_stop = any(should_stop for _, _, should_stop in candidates) or self.stop_target.holding
     self.output_a_target = np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX)
 
     self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
@@ -144,5 +169,23 @@ class LongitudinalPlanner:
     longitudinalPlan.aTarget = float(self.output_a_target)
     longitudinalPlan.shouldStop = bool(self.output_should_stop)
     longitudinalPlan.allowBrake = True
+
+    if self.stop_enabled:
+      stop = self.stop_target
+      distance = stop.virtual_distance
+      longitudinalPlan.e2eStopActive = distance is not None
+      longitudinalPlan.e2eStopDistance = distance if distance is not None else -1.
+      target = longitudinalPlan.stopTarget
+      target.active = stop.active
+      target.distance = stop.distance
+      target.holding = stop.holding
+      target.approaching = stop.approaching
+      target.approachDistance = stop.approach_distance
+      target.horizonCandidate = stop.horizon.candidate.distance >= 0.
+      target.horizonStable = stop.horizon.observation.distance >= 0.
+      target.horizonDistance = stop.horizon.candidate.distance
+      target.horizonRemaining = stop.horizon.candidate.remaining_time
+      target.horizonStableTime = stop.horizon.stable_time
+      target.horizonSpread = stop.horizon.spread
 
     pm.send('longitudinalPlan', plan_send)

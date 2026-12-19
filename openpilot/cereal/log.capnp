@@ -1288,6 +1288,11 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
   shouldStop @37: Bool;
   allowThrottle @38: Bool;
   allowBrake @39: Bool;
+  legacyConditionalExperimentalDEPRECATED @41 :Void;
+  legacyModelStopDEPRECATED @42 :Void;
+  e2eStopActive @43 :Bool; # a virtual obstacle was supplied, including green
+  e2eStopDistance @44 :Float32; # remaining travel before adding the MPC gap
+  stopTarget @45 :Custom.StopTargetState;
 
 
   solverExecutionTime @35 :Float32;
@@ -1298,6 +1303,8 @@ struct LongitudinalPlan @0xe00b5b3eba12876c {
     lead1 @2;
     lead2 @3;
     e2e @4;
+    modelStopDEPRECATED @5;
+    stopTarget @6;
   }
 
 
