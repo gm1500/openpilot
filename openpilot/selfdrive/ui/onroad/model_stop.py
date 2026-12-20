@@ -5,11 +5,14 @@ from dataclasses import dataclass
 import numpy as np
 
 from openpilot.selfdrive.controls.lib.lead_stop import get_lead_distance, get_lead_stop_distance, lead_blocks_stop, lead_covers_stop
+from openpilot.selfdrive.controls.lib.model_intent import model_intent
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.ui.onroad.braking import fresh_ui_message
 
 FRONT_OFFSET = 1.52  # nominal model reference to bumper, applied only to the drawing
 MAX_AGE = .3
+SLOWDOWN_DURATION_NS = 500_000_000
+MAX_FRAME_GAP_NS = 150_000_000  # allow up to two missed 20 Hz model frames
 
 
 @dataclass(frozen=True)
@@ -48,17 +51,38 @@ def project_target(model, distance, approaching, held, driver_braking=False):
   return StopMarker(tuple(point), yaw, distance, approaching, held, driver_braking)
 
 
+def slowdown_window(model, speed, stamp, window):
+  """Track a sustained six-second speed drop using model timestamps, independently of any stop distance."""
+  if window is not None and stamp == window[1]:
+    return window
+  acceleration = model.action.desiredAcceleration
+  if not math.isfinite(acceleration) or acceleration > -.2:
+    return None
+  intent = model_intent(model, speed)
+  if not intent.valid or intent.speeds[0] < 1. or np.interp(6., ModelConstants.T_IDXS, intent.speeds) > .7 * intent.speeds[0]:
+    return None
+  if window is None or not 0 < stamp - window[1] <= MAX_FRAME_GAP_NS:
+    return stamp, stamp
+  return window[0], stamp
+
+
 class ModelStop:
   def __init__(self):
     self.marker = None
+    self._slowdown: tuple[int, int] | None = None
     self._started_frame = self._time = self._speed = self._plan_time = 0
 
-  def update(self, sm, started_frame, now):
+  @property
+  def slowdown(self):
+    return self.marker is None and self._slowdown is not None and self._slowdown[1] - self._slowdown[0] >= SLOWDOWN_DURATION_NS
+
+  def update(self, sm, started_frame, now, *, stop_enabled=False):
     previous, self.marker = self.marker, None
+    window, self._slowdown = self._slowdown, None
     if not fresh_ui_message(sm, 'longitudinalPlan', started_frame, now):
       return
     target = sm['longitudinalPlan'].stopTarget
-    if not (target.active or target.approaching or previous is not None):
+    if not (stop_enabled or target.active or target.approaching or previous is not None):
       return
 
     calibration = 'extrinsicsCalibration'
@@ -78,10 +102,17 @@ class ModelStop:
     plan_time = sm.logMonoTime['longitudinalPlan']
     dt = now - self._time
     if started_frame != self._started_frame or plan_time < self._plan_time or not 0 <= dt <= MAX_AGE:
-      previous = None
+      previous = window = None
+    self._started_frame, self._time, self._plan_time = started_frame, now, plan_time
     speed = max(0., car.vEgo)
-    if (sm['selfdriveState'].enabled and sm['carControl'].longActive and not car.brakePressed and
-        (target.active or target.approaching)):
+    radar = sm['radarState']
+    engaged = sm['selfdriveState'].enabled and sm['carControl'].longActive and not car.brakePressed
+    # Keep evaluating behind a brief green bar. A slowdown alone cannot establish a stopping point.
+    if (stop_enabled and engaged and speed >= 1. and car.canValid and
+        not (car.standstill or car.brakeHoldActive or car.regenBraking or car.vehicleSensorsInvalid or car.espActive) and
+        not (radar.leadOne.present or radar.leadTwo.present or sm['longitudinalPlan'].hasLead or sm['longitudinalPlan'].fcw)):
+      self._slowdown = slowdown_window(sm['modelV2'], speed, sm.logMonoTime['modelV2'], window)
+    if engaged and (target.active or target.approaching):
       approaching = target.approaching and not target.active
       distance = target.approachDistance if approaching else target.distance
       held = target.holding and not approaching and speed < .3
@@ -95,9 +126,8 @@ class ModelStop:
 
     if not math.isfinite(distance) or not 0. <= distance <= 150.:
       return
-    radar = sm['radarState']
     if (lead_blocks_stop(distance, get_lead_distance(radar), previous is not None) or
         lead_covers_stop(distance, get_lead_stop_distance(radar), previous is not None)):
       return
     self.marker = project_target(sm['modelV2'], distance, approaching, held, car.brakePressed)
-    self._started_frame, self._time, self._speed, self._plan_time = started_frame, now, speed, plan_time
+    self._speed = speed

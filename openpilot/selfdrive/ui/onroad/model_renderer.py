@@ -3,10 +3,11 @@ import time
 import numpy as np
 import raylib_nb as rl
 from dataclasses import dataclass, field
+from opendbc.car.gm.values import CAR as GM_CAR
 from openpilot.selfdrive.locationd.calibrationd import HEIGHT_INIT
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop
-from openpilot.selfdrive.ui.onroad.stop_bar import draw_stop_bar
+from openpilot.selfdrive.ui.onroad.stop_bar import draw_slowdown, draw_stop_bar
 from openpilot.selfdrive.ui.onroad.overlay_style import (BOTTOM_FADE_FRACTION, ENTRY_FADE_FRACTION, PATH_END_FADE_FRACTION,
                                                        lane_policy_colors, nominal_lane_width)
 from openpilot.system.ui.lib.application import FontWeight, gui_app
@@ -79,7 +80,9 @@ class ModelRenderer(Widget):
   def _render(self, rect: rl.Rectangle):
     sm = ui_state.sm
 
-    self._model_stop.update(sm, ui_state.started_frame, time.monotonic())
+    cp = ui_state.CP
+    stop_enabled = cp is not None and cp.openpilotLongitudinalControl and cp.carFingerprint == GM_CAR.CHEVROLET_SILVERADO
+    self._model_stop.update(sm, ui_state.started_frame, time.monotonic(), stop_enabled=stop_enabled)
 
     # Check if data is up-to-date
     if not ui_state.received_since_started("extrinsicsCalibration") or not ui_state.received_since_started("modelV2"):
@@ -121,6 +124,8 @@ class ModelRenderer(Widget):
     if self._model_stop.marker is not None:
       draw_stop_bar(self._model_stop.marker, sm['carState'].vEgo, self._path_offset_z, self._project_point,
                     rect, gui_app.font(FontWeight.BOLD), self._path.raw_points, self._path.projected_points)
+    elif self._model_stop.slowdown:
+      draw_slowdown(rect, gui_app.font(FontWeight.BOLD))
 
     if render_lead_indicator and radar_state:
       self._draw_lead_indicator()

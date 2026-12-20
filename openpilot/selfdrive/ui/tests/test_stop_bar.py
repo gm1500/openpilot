@@ -8,7 +8,7 @@ import pytest
 
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.ui.onroad.model_stop import ModelStop, StopMarker
-from openpilot.selfdrive.ui.onroad.stop_bar import bar_colors, draw_stop_bar
+from openpilot.selfdrive.ui.onroad.stop_bar import bar_colors, draw_slowdown, draw_stop_bar
 from openpilot.selfdrive.ui.onroad.stop_bar_geometry import _flat_fan, _inset_quad, stop_bar_geometry
 
 
@@ -181,3 +181,95 @@ def test_label_below_bar_and_no_green_dock(monkeypatch):
   assert rl.draw_text_ex.call_args.args[2][1] > max(y for x, y in rl.draw_triangle_fan.call_args.args[0])
   draw_stop_bar(marker, 8., 1.5, lambda *args: None, RECT, None, None, None)
   assert rl.draw_triangle_fan.call_count == rl.draw_text_ex.call_count == 1
+
+
+class SlowdownDrive(Messages):
+  def __init__(self):
+    super().__init__()
+    self.display = ModelStop()
+    self['carState'].__dict__.update(canValid=True, espActive=False, standstill=False, regenBraking=False, vehicleSensorsInvalid=False)
+    self['longitudinalPlan'].hasLead = self['longitudinalPlan'].fcw = self['longitudinalPlan'].stopTarget.approaching = False
+    t = np.asarray(ModelConstants.T_IDXS)
+    self['modelV2'].velocity = NS(x=10. - .5 * t, y=np.zeros_like(t))
+    self['modelV2'].action = NS(desiredAcceleration=-.2)
+
+  def step(self, index, *, started=1, enabled=True, model_index=None):
+    t = 100. + .05 * index
+    self.recv_time = dict.fromkeys(self, t)
+    self.logMonoTime = dict.fromkeys(self, round(t * 1e9))
+    if model_index is not None:
+      self.logMonoTime['modelV2'] = 100_000_000_000 + model_index * 50_000_000
+    self.display.update(self, started, t, stop_enabled=enabled)
+    return self.display.slowdown
+
+
+def test_slowdown_needs_distinct_frames_and_yields_to_the_planner_bar():
+  sm = SlowdownDrive()
+  for i in range(10):
+    assert not sm.step(i)
+  assert not sm.step(10, model_index=9)  # repeat of last model frame
+  assert sm.step(11) and sm.display.marker is None
+  target = sm['longitudinalPlan'].stopTarget
+  assert not target.active and not target.approaching and target.distance == -1.
+  target.approaching = True
+  assert not sm.step(12) and sm.display.marker.approaching
+  target.approaching = False
+  assert sm.step(13) and sm.display.marker is None
+  assert not sm.step(14, enabled=False)
+  assert not sm.step(15)
+
+
+@pytest.mark.parametrize('service,field,value', [
+  ('carState', 'gasPressed', True), ('carState', 'brakePressed', True), ('carState', 'brakeHoldActive', True),
+  ('carState', 'canValid', False), ('carState', 'gearShifter', 'reverse'), ('carState', 'vEgo', 0.),
+  ('carControl', 'longActive', False), ('selfdriveState', 'enabled', False), ('extrinsicsCalibration', 'calStatus', 'uncalibrated'),
+  ('radarState', 'leadOne', NS(present=True)), ('radarState', 'leadTwo', NS(present=True)),
+  ('longitudinalPlan', 'fcw', True), ('longitudinalPlan', 'hasLead', True),
+  ('modelV2', 'action', NS(desiredAcceleration=-.19)), ('modelV2', 'action', NS(desiredAcceleration=math.nan)),
+])
+def test_slowdown_clears_immediately_when_ineligible(service, field, value):
+  sm = SlowdownDrive()
+  for i in range(11):
+    sm.step(i)
+  assert sm.display.slowdown
+  original = getattr(sm[service], field)
+  setattr(sm[service], field, value)
+  assert not sm.step(11)
+  setattr(sm[service], field, original)
+  assert not sm.step(12)
+
+
+@pytest.mark.parametrize('issue', ['drive', 'gap', 'rollback', 'stale', 'invalid', 'constant_speed_turn', 'weak', 'malformed'])
+def test_slowdown_needs_continuous_valid_speed_loss(issue):
+  sm = SlowdownDrive()
+  for i in range(11):
+    sm.step(i)
+  assert sm.display.slowdown
+  if issue == 'drive':
+    assert not sm.step(11, started=2)
+  elif issue == 'gap':
+    assert not sm.step(14)
+  elif issue == 'rollback':
+    assert not sm.step(11, model_index=9)
+  elif issue == 'stale':
+    assert not sm.step(11, model_index=3)
+  else:
+    velocity = sm['modelV2'].velocity
+    if issue == 'invalid':
+      sm.valid['radarState'] = False
+    elif issue == 'constant_speed_turn':
+      velocity.y = np.sqrt(100. - velocity.x**2)  # only the forward component slows
+    elif issue == 'weak':
+      velocity.x[1:] += .01  # six-second speed above 70% of initial model speed
+    else:
+      velocity.x[4] = math.nan
+    assert not sm.step(11)
+
+
+def test_slowdown_label_has_no_projected_bar_or_distance(monkeypatch):
+  rl = Mock()
+  monkeypatch.setitem(sys.modules, 'raylib_nb', rl)
+  monkeypatch.setitem(sys.modules, 'openpilot.system.ui.lib.text_measure', NS(measure_text_cached=lambda *args: NS(x=400., y=40.)))
+  draw_slowdown(RECT, None)
+  assert rl.draw_text_ex.call_args.args[1] == 'SLOWDOWN AHEAD'
+  rl.draw_triangle_fan.assert_not_called()

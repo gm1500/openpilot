@@ -18,7 +18,6 @@ def bar_colors(marker, speed):
 
 def draw_stop_bar(marker, speed, camera_height, project, rect, font, path, projected_path):
   import raylib_nb as rl
-  from openpilot.system.ui.lib.text_measure import measure_text_cached
 
   points, docked = stop_bar_geometry(marker, camera_height, project, rect, path=path, projected_path=projected_path)
   if marker.approaching and docked:
@@ -31,13 +30,25 @@ def draw_stop_bar(marker, speed, camera_height, project, rect, font, path, proje
     fan = _flat_fan(_inset_quad(points, 2 * scale))
     rl.draw_triangle_fan(fan, len(fan), rl.Color(*fill, 255))
 
-  text = marker.text
+  _draw_label(marker.text, points[:, 0].mean(), points[:, 1].max() + 8 * scale, rect, font, scale)
+
+
+def draw_slowdown(rect, font):
+  # Keep advisory text off the horizon, with no projected bar or estimated range.
+  scale = min(rect.width / 1080., rect.height / 540.)
+  _draw_label('SLOWDOWN AHEAD', rect.x + rect.width / 2, rect.y + .78 * rect.height, rect, font, scale, (255, 220, 145))
+
+
+def _draw_label(text, center, top, rect, font, scale, color=(255, 255, 255)):
+  import raylib_nb as rl
+  from openpilot.system.ui.lib.text_measure import measure_text_cached
+
   font_size = 22 * scale
   bounds = measure_text_cached(font, text, font_size)
   font_size *= min(1., (rect.width - 40 * scale) / max(bounds.x, 1.))
   bounds = measure_text_cached(font, text, font_size)
   width, height = bounds.x + 20 * scale, bounds.y + 12 * scale
-  x = np.clip(points[:, 0].mean() - width / 2, rect.x + 8 * scale, rect.x + rect.width - width - 8 * scale)
-  y = min(points[:, 1].max() + 8 * scale, rect.y + rect.height - height - 8 * scale)
+  x = np.clip(center - width / 2, rect.x + 8 * scale, rect.x + rect.width - width - 8 * scale)
+  y = min(top, rect.y + rect.height - height - 8 * scale)
   rl.draw_rectangle_rounded(rl.Rectangle(x, y, width, height), .2, 8, rl.Color(0, 0, 0, 190))
-  rl.draw_text_ex(font, text, rl.Vector2(x + 10 * scale, y + 6 * scale), font_size, 0, rl.Color(255, 255, 255, 255))
+  rl.draw_text_ex(font, text, rl.Vector2(x + 10 * scale, y + 6 * scale), font_size, 0, rl.Color(*color, 255))
