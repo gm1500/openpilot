@@ -2,13 +2,14 @@
 
 ## How SET and the map work together
 
-Automatic SLC follows the mapped limit plus your offset, up to your requested cruise speed. With an initial maximum of 120 km/h and no offset, entering a 100 zone lowers SET to 100. A later 110 zone restores 110. A 130 zone restores at most 120.
+With SLC on, the current map limit plus your offset sets cruise. **Initial Max Speed** supplies the fallback for a matched road with no speed information. For example, if you set the menu to 110 km/h and the map changes from 100 to 120, SET follows to 120 with zero offset. The hard maximum remains 145 km/h.
 
-- **SET at engagement** uses your current speed if it is higher than the current-road target or the initial maximum. For example, at 125 km/h with a 100 map limit and a 120 initial maximum, SET captures 125. If a lower preview is already showing, SET captures your speed above both that preview and the initial maximum. Otherwise the lower preview applies. The hard maximum remains 145 km/h.
-- **Manual adjustment** starts from the displayed number. A tap changes one display unit. Holding steps to five-unit marks. Selecting 110 in a 100 zone shows **MAP HOLD** and keeps 110 while that target remains. Selecting 95 in that zone makes 95 the new ceiling. While accelerating with the pedal, pressing SET/− can capture the higher vehicle speed. Speed drift alone never updates SET.
-- **Missing map data** holds the displayed SET. If the same target returns after a dropout, a manual adjustment made during the gap still applies. A different target, including a new lower preview, restores automatic limits. When no target has yet been seen, the first valid match applies.
-- **RES** recalls the previous applied SET, subject to the current map target. Disengaging or switching SLC off clears the temporary override. Switching SLC off leaves the visible SET in place and drops any higher stored request.
-- **On screen** the sign shows the limit before the offset and the number below it shows SET. A matched advisory can supply a target when no legal speed is available. Tap the sign to toggle SLC. The green pulse ends when speed settles or the driver intervenes.
+- **SET and RES** use a current limit when one is available. Engaging at 77 on a 50 advisory selects 50. When a posted 100 becomes available, SET changes to 100. Cruise never sets itself from speed drift.
+- **Manual adjustment** starts at the displayed SET. Tap for one display unit or hold for five-unit steps. An adjustment lasts for the current section. Only a higher override can carry to a directly connected, aligned section with the same posted limit. A lower override ends at the next section. An interrupted match, a new speed, or entering a previewed section restores automatic selection. Gas plus SET/− can still capture speed while engaged.
+- **No mapped limit** uses Initial Max Speed without the offset. This can raise SET on untagged roads. A missing map tag does not establish the legal speed. Check posted signs and adjust SET as needed. A fresh matched advisory still takes priority when there is no legal limit.
+- **Lost or uncertain data** holds the visible SET during a dropout, stale fix or unresolved restriction. RES cannot raise SET on this evidence. A new SET engagement starts at the menu value while waiting for a match. A fresh limit replaces any adjustment made during the gap.
+- **Switching SLC off** leaves the displayed SET in place and clears overrides. With SLC off, normal SET and RES behavior applies.
+- **On screen** the sign shows the limit before the offset. The number underneath shows the applied SET. Tap the sign to toggle SLC. **MENU MAX** means the menu value is supplying SET. **MAP WAIT** means the controller is waiting for usable map data. Neither displays the menu speed as a posted sign. The green pulse ends when speed settles or the driver intervenes.
 
 The native planner still handles braking, following traffic and curve speed. Actual road speed can overshoot during a change or on a hill.
 

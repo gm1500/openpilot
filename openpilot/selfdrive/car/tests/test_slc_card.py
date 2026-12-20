@@ -75,21 +75,21 @@ def test_first_engagement_and_map_loss_publish_matching_cruise_and_ui_state(card
   assert applied == 115 and state.state == 'active'
 
 
-def test_explicit_set_above_initial_max_and_existing_preview_then_new_reduction(card_replay):
+def test_set_at_high_speed_respects_existing_preview_and_new_reduction(card_replay):
   _, cs, msg, step = card_replay
   cs.vEgo = 125 / 3.6
   cs.buttonEvents = [car.CarState.ButtonEvent(type='decelCruise', pressed=False)]
   state, applied = step(100.)
-  assert applied == 125 and state.state == 'paused' and state.driverSpeedOverride
+  assert applied == 75 and state.state == 'active' and not state.driverSpeedOverride
   cs.buttonEvents = []
   state, applied = step(100.1)
-  assert applied == 125
+  assert applied == 75
   msg.nextSpeedLimit = 60 / 3.6
   state, applied = step(100.2)
   assert applied == 65 and state.state == 'active' and not state.driverSpeedOverride
 
 
-def test_held_increase_during_map_loss_survives_recovery_and_serializes(card_replay):
+def test_held_increase_during_map_loss_expires_on_recovery_and_serializes(card_replay):
   # The 100 km/h limit vanished during a + hold. Publishing driverSpeedOverride
   # on recovery used to crash card because np.clip leaked a NumPy boolean.
   service, cs, msg, step = card_replay
@@ -105,12 +105,12 @@ def test_held_increase_during_map_loss_survives_recovery_and_serializes(card_rep
     service.sm.valid['mapSpeedLimit'] = not 14 <= tick < 134
     cs.buttonEvents = [car.CarState.ButtonEvent(type='accelCruise', pressed=tick == 1)] if tick in (1, 121) else []
     state, applied = step(now)
-    assert applied == (100 if tick < 51 else 105 if tick < 101 else 110)
+    assert applied == (100 if tick < 51 or tick >= 134 else 105 if tick < 101 else 110)
     if 14 <= tick < 134:
       assert state.state == 'waiting'
-  assert state.driverSpeedOverride and state.state == 'paused'
+  assert not state.driverSpeedOverride and state.state == 'active'
   assert state.targetSpeed * 3.6 == pytest.approx(100)
-  assert state.adjustingSpeed == 0
+  assert state.adjustingSpeed * 3.6 == pytest.approx(100)
 
   msg.speedLimit = 80 / 3.6
   state, applied = step(101.5)
@@ -131,3 +131,97 @@ def test_live_map_taps_publish_native_override_in_both_directions(card_replay, b
   state, applied = step(100.03)
   assert applied == expected and state.driverSpeedOverride
   assert type(service.v_cruise_helper.map_cruise.driver_speed_override) is bool
+
+
+def tap(cs, step, button, now):
+  for pressed in (True, False):
+    cs.buttonEvents = [car.CarState.ButtonEvent(type=button, pressed=pressed)]
+    now += .01
+    step(now)
+  cs.buttonEvents = []
+  return step(now + .01)
+
+
+@pytest.mark.parametrize('button,same_run,expected', [
+  ('accelCruise', True, 101),
+  ('decelCruise', True, 100),
+  ('accelCruise', False, 100),
+])
+def test_only_a_higher_override_follows_a_joined_same_limit_way(card_replay, button, same_run, expected):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings()
+  msg.speedLimit, msg.nextSpeedLimitValid = 100 / 3.6, False
+  msg.matchedWayId, msg.limitStartMonoTime = 30, int(99e9)
+  assert step(100.)[1] == 100
+  state, applied = tap(cs, step, button, 100.)
+  assert state.driverSpeedOverride and applied == (101 if button == 'accelCruise' else 99)
+  msg.matchedWayId = 31
+  if not same_run:
+    msg.limitStartMonoTime = int(100e9)
+  state, applied = step(100.1)
+  assert applied == expected and state.driverSpeedOverride == (expected > 100)
+  msg.speedLimit = 120 / 3.6
+  state, applied = step(100.2)
+  assert applied == 120 and not state.driverSpeedOverride
+
+
+def test_slc_uses_menu_only_for_a_matched_road_without_a_limit(card_replay):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings(offset_value=5)
+  msg.speedLimit, msg.nextSpeedLimitValid, msg.matchedWayId = 70 / 3.6, False, 30
+  assert step(100.)[1] == 75
+  msg.speedLimit = 0.
+  assert step(100.1)[1] == 75  # unresolved restriction
+  msg.noSpeedLimit = True
+  msg.positionEstimated, msg.positionMonoTime = True, int(100.1e9)
+  assert step(100.2)[1] == 75
+  msg.positionEstimated, msg.matchedWayId = False, 0
+  assert step(100.3)[1] == 75
+  msg.matchedWayId = 31
+  state, applied = step(100.4)
+  assert applied == 120 and state.state == 'fallback' and state.targetSpeed == 0. and not state.driverSpeedOverride
+  service.sm.valid['mapSpeedLimit'] = False
+  state, applied = step(100.45)
+  assert state.state == 'waiting' and applied == 120
+  service.sm.valid['mapSpeedLimit'] = True
+  service.initial_cruise_speed = 95
+  assert step(100.5)[1] == 95
+  assert tap(cs, step, 'accelCruise', 100.5)[1] == 96
+  msg.speedLimit, msg.noSpeedLimit = 100 / 3.6, False
+  state, applied = step(100.6)
+  assert applied == 105 and not state.driverSpeedOverride
+
+
+def test_fresh_limit_after_advisory_engagement_replaces_set(card_replay):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings()
+  cs.vEgo = 77 / 3.6
+  msg.speedLimit, msg.advisorySpeed, msg.nextSpeedLimitValid = 0., 50 / 3.6, False
+  assert step(100.)[1] == 50
+  assert tap(cs, step, 'accelCruise', 100.)[1] == 51
+  msg.speedLimit = 100 / 3.6
+  cs.gasPressed = True
+  assert step(100.1)[1] == 51
+  cs.gasPressed = False
+  state, applied = step(100.2)
+  assert applied == 100 and not state.driverSpeedOverride
+
+
+def test_override_of_lower_preview_expires_on_entry(card_replay):
+  _, cs, msg, step = card_replay
+  assert step(100.)[1] == 75
+  assert tap(cs, step, 'accelCruise', 100.)[1] == 76
+  msg.nextSpeedLimitValid, msg.speedLimit = False, msg.nextSpeedLimit
+  state, applied = step(100.1)
+  assert applied == 75 and not state.driverSpeedOverride
+
+
+def test_clipped_offset_does_not_hide_a_new_posted_limit(card_replay):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings(offset_value=30)
+  msg.speedLimit, msg.nextSpeedLimitValid = 120 / 3.6, False
+  assert step(100.)[1] == 145
+  assert tap(cs, step, 'decelCruise', 100.)[1] == 144
+  msg.speedLimit = 130 / 3.6
+  state, applied = step(100.1)
+  assert applied == 145 and not state.driverSpeedOverride

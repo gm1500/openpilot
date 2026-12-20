@@ -344,3 +344,57 @@ def test_endpoint_handoff_rechecks_direction_and_timed_conditions():
   assert service.update(fix, 101.2)[1] == pytest.approx(30/3.6)
   service._offline_tracker.reset()
   assert service.update(replace(fix, bearing=180., timestamp=102.), 102.)[1] == pytest.approx(80/3.6)
+
+
+@pytest.mark.parametrize('tags,expected', [
+  ({}, True), ({'maxspeed': 'none'}, True), ({'maxspeed': 'signals'}, False),
+  ({'maxspeed:conditional': '30 @ wet'}, False), ({'maxspeed:advisory': '50'}, False),
+  ({'maxspeed:forward': 'unknown'}, False), ({'school_zone': 'yes'}, False),
+])
+def test_no_speed_limit_requires_a_positive_unrestricted_match(tags, expected):
+  road = polyline(((0, -100), (0, 100)), None, 1, **tags)
+  service = osm.OSMSpeedLimit()
+  service._thread = Mock()
+  service._offline = SimpleNamespace(update=lambda fix, now: (road,))
+  fix = osm.GpsFix(*point(0, -10), 0., 3., 100., speed=20.)
+  service.update(fix, 100.)
+  assert service.speed_match is not None and service.no_speed_limit == expected
+  service.update(None, 101.)
+  assert not service.no_speed_limit
+
+
+@pytest.mark.parametrize('offline', [True, False])
+@pytest.mark.parametrize('next_speed', ['100', '110', None])
+def test_publisher_tracks_only_direct_equal_limit_continuations(offline, next_speed):
+  roads = (polyline(((0, -200), (0, 0)), '100', 1, ref='2', oneway='yes'),
+           polyline(((0, 0), (0, 200)), next_speed, 2, ref='2', oneway='yes'))
+  if offline:
+    roads = tuple(replace(r, node_ids=()) for r in roads)
+  service = osm.OSMSpeedLimit()
+  service._thread = Mock()
+  service._offline = SimpleNamespace(update=lambda fix, now: roads)
+  start = osm.GpsFix(*point(0, -15), 0., 3., 100., speed=30.)
+  if not offline:
+    service._cache = roads, start, 100.
+  service.update(start, 100.)
+  assert service.limit_start_ns == int(100e9)
+  end = osm.GpsFix(*point(0, 15), 0., 3., 101., speed=30.)
+  service.update(end, 101.)
+  assert service.speed_match.road.way_id == 2
+  assert service.limit_start_ns == {'100': int(100e9), '110': int(101e9), None: 0}[next_speed]
+  service.update(None, 101.1)
+  service.update(replace(end, timestamp=102.), 102.)
+  assert service.limit_start_ns == (int(102e9) if next_speed else 0)
+
+
+def test_shared_junction_turn_and_disconnected_road_break_continuity():
+  tracker = osm.RoadTracker()
+  before = polyline(((0, -100), (0, 0)), '100', 1)
+  turn = polyline(((0, 0), (100, 0)), '100', 2)
+  parallel = polyline(((5, 0), (5, 100)), '100', 3)
+  def match(road, x, y, bearing):
+    return osm.road_candidates((road,), osm.GpsFix(*point(x, y), bearing, 3., 100.))[0]
+  original = match(before, 0, -5, 0.)
+  assert not tracker.joined(original, match(turn, 5, 0, 90.))
+  assert not tracker.joined(original, match(parallel, 5, 5, 0.))
+  assert not tracker.joined(original, match(before, 0, -6, 180.))

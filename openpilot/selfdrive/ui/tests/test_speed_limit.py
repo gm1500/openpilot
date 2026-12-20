@@ -97,7 +97,8 @@ def test_recovery_display_preserves_missing_preview_and_disabled_states(monkeypa
   assert draw.call_args.kwargs['advisory'] is (preview is not None)
 
 
-def test_missing_limit_keeps_actual_cruise_target_and_shows_map_wait(monkeypatch):
+@pytest.mark.parametrize('state,label', [('waiting', 'MAP WAIT'), ('fallback', 'MENU MAX')])
+def test_missing_limit_keeps_actual_set_separate_from_the_sign(monkeypatch, state, label):
   texts = []
   monkeypatch.setattr(ui.gui_app, 'font', lambda *args: rl.Font())
   monkeypatch.setattr(ui.gui_app, 'texture', lambda *args: NS(width=100, height=100))
@@ -105,5 +106,5 @@ def test_missing_limit_keeps_actual_cruise_target_and_shows_map_wait(monkeypatch
   for name in ('draw_rectangle_rounded', 'draw_rectangle_rounded_lines_ex', 'draw_texture_ex', 'draw_rectangle_rec'):
     monkeypatch.setattr(ui.rl, name, lambda *args: None)
   monkeypatch.setattr(ui.rl, 'draw_text_ex', lambda font, value, *args: texts.append(value))
-  ui.draw_speed_limit(rl.Rectangle(0, 0, 180, 204), None, 105, True, rl.WHITE, state='waiting')
-  assert texts == ['MAXIMUM', '–', 'km/h', '105', 'MAP WAIT']
+  ui.draw_speed_limit(rl.Rectangle(0, 0, 180, 204), None, 105, True, rl.WHITE, state=state)
+  assert texts == ['MAXIMUM', '–', 'km/h', '105', label]

@@ -55,14 +55,14 @@ def test_visible_lower_limit_applies_immediately_at_any_qualified_distance(dista
   assert d.helper.map_cruise.preview_speed_ms is None
 
 
-def test_higher_preview_cannot_override_current_limit_or_lower_driver_set():
+def test_higher_limit_above_menu_waits_for_road_entry():
   d = Drive()
   d.approach(130.)
   assert d.target == 100
   assert d.helper.map_cruise.preview_speed_ms is None
   d.speed, d.preview = 130., None
   d.tick()
-  assert d.target == 120
+  assert d.target == 130
 
 
 def test_preview_alone_never_raises_set_on_unmatched_road():

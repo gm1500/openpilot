@@ -96,8 +96,8 @@ class TogglesLayout(Widget):
     self._toggles: dict[str, ListItem] = {}
     self._initial_cruise_speed = ListItem(
       title=lambda: tr("Initial Max Speed"),
-      description=lambda: tr("Max speed when engaging openpilot. If you are already driving faster, your current speed is used. " +
-                             "Resume restores the previous max speed. Changes apply the next time you engage."),
+      description=lambda: tr("With SLC on, this sets cruise when a matched road has no limit or advisory. A new limit can set cruise higher. " +
+                             "With SLC off, SET uses this speed or your current speed, whichever is higher. Resume recalls the last setting."),
       action_item=InitialCruiseSpeedControl(),
       icon="speed_limit.png",
     )

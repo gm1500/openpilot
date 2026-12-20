@@ -3,7 +3,7 @@ import numpy as np
 
 from opendbc.car.structs import car
 from openpilot.common.constants import CV
-from openpilot.selfdrive.car.map_cruise import MapCruise
+from openpilot.selfdrive.car.map_cruise import MapCruise, UNKNOWN_ROAD
 from openpilot.selfdrive.car.slc_settings import SLCSettings
 
 
@@ -33,6 +33,7 @@ class VCruiseHelper:
   def __init__(self, CP):
     self.CP = CP
     self.map_cruise = MapCruise(CP)
+    self._fallback_kph = V_CRUISE_INITIAL
     self.v_cruise_kph = V_CRUISE_UNSET
     self.v_cruise_cluster_kph = V_CRUISE_UNSET
     self.v_cruise_kph_last = 0
@@ -44,8 +45,10 @@ class VCruiseHelper:
     return self.v_cruise_kph != V_CRUISE_UNSET
 
   def update_v_cruise(self, CS, enabled, is_metric, *, map_enabled=False, map_speed=None, map_gps_time=0., now=0.,
-                      slc_settings=None, map_preview=None):
-    self.map_cruise.update(map_enabled, map_speed, map_gps_time, now, slc_settings or SLCSettings(), is_metric, map_preview, CS.vEgo)
+                      slc_settings=None, map_preview=None, map_road=UNKNOWN_ROAD, initial_speed=None):
+    if initial_speed is not None:
+      self._fallback_kph = max(V_CRUISE_INITIAL, min(initial_speed, V_CRUISE_MAX))
+    self.map_cruise.update(map_enabled, map_speed, map_gps_time, now, slc_settings or SLCSettings(), is_metric, map_preview, CS.vEgo, map_road)
     if not enabled or not CS.cruiseState.available:
       self.map_cruise.reset()
     self.v_cruise_kph_last = self.v_cruise_kph
@@ -56,8 +59,8 @@ class VCruiseHelper:
         self._update_v_cruise_non_pcm(CS, enabled, is_metric)
         self.update_button_timers(CS, enabled)
         if enabled and self.v_cruise_initialized:
-          self.v_cruise_kph = self.map_cruise.limit(self.v_cruise_kph, CS, adjusted=self.v_cruise_kph != self.v_cruise_kph_last,
-                                                   held=any(self.button_timers.values()))
+          self.v_cruise_kph = self.map_cruise.limit(self.v_cruise_kph, CS, fallback_kph=self._fallback_kph,
+                                                   adjusted=self.v_cruise_kph != self.v_cruise_kph_last, held=any(self.button_timers.values()))
         self.v_cruise_cluster_kph = self.v_cruise_kph
       else:
         self.v_cruise_kph = CS.cruiseState.speed * CV.MS_TO_KPH
@@ -140,22 +143,16 @@ class VCruiseHelper:
       return
 
     resume = self.v_cruise_initialized and any(b.type in (ButtonType.accelCruise, ButtonType.resumeCruise) for b in CS.buttonEvents)
-    if resume:
+    self.map_cruise.reset()
+    self._fallback_kph = max(V_CRUISE_INITIAL, min(initial_speed, V_CRUISE_MAX))
+    if self.map_cruise.enabled:
+      # RES must not raise an existing SET from a stale fix or preview alone.
+      # A fresh match takes priority over the seed, including on re-engagement.
+      seed = min(self.v_cruise_kph, self._fallback_kph) if resume else self._fallback_kph
+      self.v_cruise_kph = self.map_cruise.limit(seed, CS, fallback_kph=self._fallback_kph)
+    elif resume:
       self.v_cruise_kph = self.v_cruise_kph_last
     else:
       self.v_cruise_kph = int(round(np.clip(max(CS.vEgo * CV.MS_TO_KPH, initial_speed), V_CRUISE_INITIAL, V_CRUISE_MAX)))
 
-    self.map_cruise.reset()
-    # Capture speed once on SET, never from drift or an automatic map change.
-    # A configured maximum above the vehicle speed is not a manual override.
-    target = self.map_cruise.target_kph
-    capture = False
-    if not resume and target is not None:
-      current = round(min(CS.vEgo * CV.MS_TO_KPH, V_CRUISE_MAX))
-      # Keep the normal advance reduction unless SET was pressed above
-      # both the existing preview and the configured initial maximum.
-      if current > target and (self.map_cruise.preview_speed_ms is None or current > initial_speed):
-        self.v_cruise_kph = current
-        capture = True
-    self.v_cruise_kph = self.map_cruise.limit(self.v_cruise_kph, CS, adjusted=capture)
     self.v_cruise_cluster_kph = self.v_cruise_kph

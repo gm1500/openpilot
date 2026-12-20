@@ -373,6 +373,20 @@ class RoadTracker:
       if len(options) == 1:
         self._continuations[id(road), forward] = options[0]
 
+  def joined(self, previous: RoadMatch, current: RoadMatch) -> bool:
+    """Only carry a speed selection along the same directed way or a direct continuation."""
+    if previous.forward is None or current.forward is None:
+      return False
+    before, after = previous.road, current.road
+    if before.way_id == after.way_id:
+      return previous.forward == current.forward and (before is after or same_directed_way(before, after))
+    if before.node_ids and after.node_ids:
+      # A turn at a shared junction is not a continuation of the same stretch.
+      return (before.node_ids[-1 if previous.forward else 0] == after.node_ids[0 if current.forward else -1] and
+              previous.bearing is not None and current.bearing is not None and
+              abs((current.bearing - previous.bearing + 180) % 360 - 180) <= 15.)
+    return self._continuations.get((id(before), previous.forward)) == (after, current.forward)
+
   def _offline_progress(self, previous: RoadMatch, current: RoadMatch, maximum: float) -> float | None:
     if current.distance > 15 or current.heading_error is None or current.heading_error > 12:
       return None
@@ -814,6 +828,9 @@ class OSMSpeedLimit:
     self._network_type: str | None = None
     self._network_generation = 0
     self.speed_match: RoadMatch | None = None
+    self.no_speed_limit = False
+    self.limit_start_ns = 0
+    self._last_limit = None
     self.speed_source = 'none'
     self.zone_type = 'none'
     self.zone_source = ''
@@ -878,7 +895,9 @@ class OSMSpeedLimit:
       self._wake.set()
 
   def update(self, fix: GpsFix | None, now: float, *, advance=False, prediction=None) -> tuple[GpsFix, float | None, float | None, float] | None:
+    previous = self.speed_match
     self.speed_match = None
+    self.no_speed_limit = False
     self.speed_source = 'none'
     self.zone_type = 'none'
     self.zone_source = ''
@@ -969,6 +988,21 @@ class OSMSpeedLimit:
       elif speed is None or restriction.speed <= speed:
         speed, advisory, ahead = restriction.speed, None, 0.
         self.zone_type = restriction.kind
+    # A failed lookup, unsupported speed tags and unresolved restrictions are
+    # all unknown. Only a positive current-road match can select the menu speed.
+    if match is not None and match.road.way_id > 0 and match.forward is not None:
+      tags = match.road.tags
+      self.no_speed_limit = (speed is None and advisory is None and restriction is None and
+                             tags.get('maxspeed', 'none') == 'none' and not any(k.startswith('maxspeed:') for k in tags) and
+                             tags.get('school_zone') != 'yes' and tags.get('hazard') != 'school_zone')
+    # Keep a run identifier across publisher cycles so a missed intermediate
+    # way cannot carry an override over a different or unknown limit.
+    if speed is None or ahead or match is None or not match.road.way_id:
+      self.limit_start_ns = 0
+    elif (not self.limit_start_ns or previous is None or speed != self._last_limit or
+          not tracker.joined(previous, match)):
+      self.limit_start_ns = int(now * 1e9)
+    self._last_limit = speed
     return fix, speed, advisory, ahead
 
   def _run(self):

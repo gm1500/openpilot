@@ -145,9 +145,9 @@ class InitialCruiseSpeedPicker(BigDialogBase):
 
 class InitialCruiseSpeedButton(BigButton):
   def __init__(self):
-    super().__init__("initial max speed", " ", description="Max speed when engaging openpilot.\n" +
-                                                           "If you are already driving faster, your current speed is used.\n" +
-                                                           "Resume restores the previous max speed.",
+    super().__init__("initial max speed", " ", description="SLC uses this speed on roads without a mapped limit or advisory.\n" +
+                                                           "A new limit can set cruise higher.\n" +
+                                                           "With SLC off, SET uses the higher of this and your current speed.",
                      icon=gui_app.texture("icons_mici/longitudinal/speed_dial.png", 75, 64))
     self._picker = InitialCruiseSpeedPicker(self.refresh)
     self.set_click_callback(lambda: gui_app.push_widget(self._picker))

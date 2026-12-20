@@ -1,9 +1,4 @@
-"""Bound the native planner's cruise input without changing the driving mode.
-
-Automatic adjustments follow the map up to the driver's request. An explicit
-higher SET takes priority for this limit, including brief losses of map data.
-A new limit restores automatic control. Previews never raise the applied speed.
-"""
+"""Follow the current SLC target, with temporary overrides scoped to the matched road."""
 import math
 from dataclasses import dataclass
 
@@ -43,7 +38,18 @@ def map_cruise_supported(CP) -> bool:
   return CP is not None and CP.openpilotLongitudinalControl and not (CP.pcmCruise or CP.notCar or CP.passive)
 
 
-def read_map_speed(sm, now: float, replay: bool = False) -> tuple[float | None, float]:
+@dataclass(frozen=True)
+class MapRoad:
+  way_id: int = 0
+  limit_start: int = 0
+  advisory: bool = False
+  no_limit: bool = False
+
+
+UNKNOWN_ROAD = MapRoad()
+
+
+def read_map_match(sm, now: float, replay: bool = False) -> tuple[float | None, float, MapRoad]:
   """Reject stale publishers even if a receiver has only just seen their packet."""
   msg = sm['mapSpeedLimit']
   stamp = (msg.positionMonoTime if msg.positionEstimated else msg.gpsMonoTime) * 1e-9
@@ -56,9 +62,21 @@ def read_map_speed(sm, now: float, replay: bool = False) -> tuple[float | None, 
            0 <= now - sm.logMonoTime['mapSpeedLimit'] * 1e-9 <= MAP_MESSAGE_MAX_AGE and
            # Replay compares recorded CAN/GPS/publisher times, not host receive time.
            (replay or 0 <= now - sm.recv_time['mapSpeedLimit'] <= MAP_MESSAGE_MAX_AGE) and
-           now - stamp <= (MAP_MESSAGE_MAX_AGE if msg.positionEstimated else MAP_GPS_MAX_AGE) and msg.headingValid and
-           math.isfinite(speed) and 0 < speed <= 300 / 3.6)
-  return (speed if valid else None), stamp
+           now - stamp <= (MAP_MESSAGE_MAX_AGE if msg.positionEstimated else MAP_GPS_MAX_AGE) and msg.headingValid)
+  if not valid:
+    return None, stamp, UNKNOWN_ROAD
+  way_id = getattr(msg, 'matchedWayId', 0)
+  if math.isfinite(speed) and 0 < speed <= 300 / 3.6:
+    return speed, stamp, MapRoad(way_id, getattr(msg, 'limitStartMonoTime', 0), msg.speedLimit == 0.)
+  # Never treat stale data, a projected position or an unresolved restriction
+  # as permission to raise SET to the configured no-limit speed.
+  no_limit = (way_id > 0 and msg.speedLimit == speed == 0. and not msg.positionEstimated and
+              getattr(msg, 'noSpeedLimit', False) and not msg.nextSpeedLimitValid)
+  return None, stamp, MapRoad(way_id, no_limit=no_limit)
+
+
+def read_map_speed(sm, now: float, replay: bool = False) -> tuple[float | None, float]:
+  return read_map_match(sm, now, replay)[:2]
 
 
 def read_map_display(sm, now: float) -> float | None:
@@ -86,7 +104,7 @@ def _posted_kph(speed_ms: float | None) -> float | None:
 
 
 class MapCruise:
-  """Track the map ceiling separately from the driver's requested speed."""
+  """A new limit replaces SET. Only a higher override can follow a connected same-limit road."""
 
   def __init__(self, CP):
     self.supported = map_cruise_supported(CP)
@@ -96,22 +114,25 @@ class MapCruise:
     self.preview_advisory = False
     self.adjusting_kph: float | None = None
     self._settled_since: float | None = None
-    self._driver_set: float | None = None
-    self._last_target_kph: float | None = None
-    self._above_limit = False
+    self._road = UNKNOWN_ROAD
+    self._current_kph: float | None = None
+    self.reset()
     self._last_fix = 0.
     self._now = 0.
 
   def update(self, enabled: bool, speed_ms: float | None, gps_time: float, now: float,
-             settings: SLCSettings, metric: bool, preview: MapPreview | None, v_ego: float):
+             settings: SLCSettings, metric: bool, preview: MapPreview | None, v_ego: float, road: MapRoad = UNKNOWN_ROAD):
     self.enabled = enabled and self.supported
     self._now = now
+    self._road = UNKNOWN_ROAD
+    self._current_kph = None
     self.target_kph = self.preview_speed_ms = None
     self.preview_advisory = False
     if not self.enabled or not (0 < gps_time <= now and now - gps_time <= MAP_GPS_MAX_AGE and gps_time >= self._last_fix):
       return
 
-    posted = _posted_kph(speed_ms)
+    self._road = road
+    self._current_kph = posted = _posted_kph(speed_ms)
     if settings.advance and preview is not None and preview.way_id > 0 and 0 <= preview.distance <= 1000 and 2 <= v_ego <= 75:
       upcoming = _posted_kph(preview.speed)
       # mapd qualifies the approach. A future increase cannot release a current restriction.
@@ -119,42 +140,44 @@ class MapCruise:
         posted = upcoming
         self.preview_speed_ms = preview.speed
         self.preview_advisory = preview.advisory
-    if posted is not None:
+    if posted is not None or road.no_limit:
       self._last_fix = gps_time
+    if posted is not None:
       self.target_kph = settings.target(posted, metric)
 
   def reset(self):
-    self._driver_set = self.adjusting_kph = self._settled_since = None
-    self._last_target_kph = None
-    self._above_limit = False
+    self.adjusting_kph = self._settled_since = None
+    self._last_zone = None
+    self._last_way = 0
+    self._override = self._above_limit = False
+    self._using_fallback = False
 
-  def limit(self, set_kph: float, CS, *, adjusted: bool = False, held: bool = False) -> float:
-    """Apply a fresh limit unless the driver selected a higher speed for it."""
+  def limit(self, set_kph: float, CS, *, fallback_kph: float, adjusted: bool = False, held: bool = False) -> float:
     if not self.enabled:
       self.reset()
       return set_kph
+    road = self._road
     target = self.target_kph
-    # A dropout is not a speed-zone change. Keep the most recent target so
-    # button presses during the gap survive the return of that same limit.
-    changed = target is not None and self._last_target_kph is not None and target != self._last_target_kph
-    if changed:
-      self._above_limit = False
-    if target is not None:
-      self._last_target_kph = target
-    if adjusted or self._driver_set is None:
-      self._driver_set = float(set_kph)
-    # A button edge computed against the previous SET must not override
-    # a new restriction appearing on that same frame.
-    if adjusted and not changed:
-      limit = self._last_target_kph
-      self._above_limit = limit is not None and self._driver_set > limit
+    # Keep a menu fallback out of map telemetry and never add the map offset to it.
+    automatic = fallback_kph if road.no_limit and target is None else target
+    # Raw limits distinguish zones even if the offset clips both to 145.
+    # Entering a previewed section counts as a new current match.
+    zone = (road.limit_start, self._current_kph, road.advisory, self.preview_speed_ms,
+            self.preview_advisory, automatic) if automatic is not None else None
+    carry = self._above_limit and road.limit_start > 0 and not road.advisory and self.preview_speed_ms is None
+    if automatic is None or zone != self._last_zone or (road.way_id != self._last_way and not carry):
+      # A button edge calculated against the old SET cannot defeat a new limit.
+      self._override = self._above_limit = False
+    elif adjusted:
+      self._override = bool(set_kph != automatic)
+      self._above_limit = bool(set_kph > automatic)
+    self._last_zone, self._last_way = zone, road.way_id
 
-    # A missing/stale limit leaves SET exactly where the driver last saw it.
-    # Only a fresh current match may restore a previously limited driver SET.
     intervention = CS.gasPressed or CS.brakePressed or held or bool(CS.buttonEvents)
-    result = set_kph if target is None or self._above_limit else min(self._driver_set, target)
+    result = set_kph if automatic is None or self._override else automatic
     if self.preview_speed_ms is not None or intervention:
       result = min(result, set_kph)
+    self._using_fallback = road.no_limit and target is None and not self._override and result == fallback_kph
 
     # Feedback is strictly read-only. A settled speed or pedal/button input
     # ends the pulse until the map next changes the applied speed.
@@ -174,8 +197,7 @@ class MapCruise:
 
   @property
   def driver_speed_override(self) -> bool:
-    return bool(self._above_limit or
-                (self._driver_set is not None and self.target_kph is not None and self._driver_set < self.target_kph))
+    return self._override
 
   def state(self, engaged: bool) -> str:
     if not self.supported:
@@ -183,7 +205,7 @@ class MapCruise:
     if not self.enabled:
       return 'off'
     if self.target_kph is None:
-      return 'waiting'
+      return 'fallback' if engaged and self._using_fallback else 'waiting'
     if engaged and self._above_limit:
       return 'paused'
     return 'active' if engaged else 'armed'

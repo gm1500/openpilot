@@ -60,16 +60,16 @@ class TestMapCruise(unittest.TestCase):
     self.assertEqual(self.helper.v_cruise_kph, 255)
     self.assertIsNone(self.helper.map_cruise.adjusting_kph)
 
-  def test_lower_set_wins_across_speed_zones(self):
+  def test_new_map_limits_replace_a_lower_set_and_initial_menu_speed(self):
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 40)
-    self.assertTrue(self.helper.map_cruise.driver_speed_override)
-    self.assertIsNone(self.helper.map_cruise.adjusting_kph)
-    for limit, expected in [(30, 30), (25, 25), (100, 40), (120, 40)]:
+    self.assertEqual(self.helper.v_cruise_kph, 50)
+    self.assertFalse(self.helper.map_cruise.driver_speed_override)
+    self.assertEqual(self.helper.map_cruise.adjusting_kph, 50)
+    for limit in (30, 25, 100, 120):
       self.limit = limit
       self.tick()
-      self.assertEqual(self.helper.v_cruise_kph, expected)
-      self.assertEqual(self.helper.v_cruise_cluster_kph, expected)
+      self.assertEqual(self.helper.v_cruise_kph, limit)
+      self.assertEqual(self.helper.v_cruise_cluster_kph, limit)
       self.assertEqual(self.helper.map_cruise.target_kph, limit)
       self.assertEqual(self.helper.map_cruise.state(True), 'active')
 
@@ -82,9 +82,9 @@ class TestMapCruise(unittest.TestCase):
     self.enabled = True
     self.tick(ticks=5)
 
-  def test_set_captures_current_speed_above_the_applicable_maximum(self):
-    for limit, speed, expected in [(100, 130, 130), (100, 110, 110), (100, 90, 100), (130, 125, 125),
-                                   (130, 80, 120), (None, 130, 130), (None, 85, 120), (110, 160, 145)]:
+  def test_set_prefers_slc_then_the_menu_speed_over_measured_speed(self):
+    for limit, speed, expected in [(100, 130, 100), (100, 110, 100), (100, 90, 100), (130, 125, 130),
+                                   (130, 80, 130), (None, 130, 120), (None, 85, 120), (110, 160, 110)]:
       with self.subTest(limit=limit, speed=speed):
         self.limit = limit
         self.engage(speed)
@@ -97,22 +97,24 @@ class TestMapCruise(unittest.TestCase):
   def test_resume_does_not_convert_speed_drift_into_a_higher_set(self):
     self.limit = 100
     self.engage(130)
+    self.tap(ButtonType.accelCruise)
     self.assertEqual(self.helper.map_cruise.state(True), 'paused')
     self.limit = 70
     self.engage(135, button=ButtonType.accelCruise)
     self.assertEqual(self.helper.v_cruise_kph, 70)
     self.assertEqual(self.helper.map_cruise.state(True), 'active')
 
-  def test_capture_ends_at_a_new_limit_and_does_not_revive(self):
+  def test_override_ends_on_reacquisition_even_if_speed_matches(self):
     self.limit = 100
     self.engage(130)
+    self.tap(ButtonType.accelCruise)
     self.assertIsNone(self.helper.map_cruise.adjusting_kph)
-    for limit, expected in [(None, 130), (100, 130), (90, 90), (100, 100), (140, 130)]:
+    for limit, expected in [(None, 101), (100, 100), (90, 90), (100, 100), (140, 140)]:
       self.limit = limit
       self.tick()
       self.assertEqual(self.helper.v_cruise_kph, expected)
 
-  def test_resume_uses_previous_applied_speed_with_a_higher_limit(self):
+  def test_resume_uses_new_higher_limit(self):
     self.helper.initialize_v_cruise(self.cs, 120)
     self.limit = 90
     self.tick()
@@ -123,7 +125,17 @@ class TestMapCruise(unittest.TestCase):
     self.tick(ButtonType.resumeCruise, False)
     self.helper.initialize_v_cruise(self.cs, 120)
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 90)
+    self.assertEqual(self.helper.v_cruise_kph, 110)
+
+  def test_resume_with_stale_data_does_not_raise_set_to_menu_speed(self):
+    self.engage(40)
+    self.assertEqual(self.helper.v_cruise_kph, 50)
+    self.limit = None
+    self.engage(40, button=ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 50)
+    self.limit = 100
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 100)
 
   def test_stale_reordered_and_invalid_data_do_not_release_cap(self):
     self.helper.initialize_v_cruise(self.cs, 130)
@@ -142,7 +154,7 @@ class TestMapCruise(unittest.TestCase):
     self.assertEqual(self.helper.v_cruise_kph, 110)
     self.limit = 145
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 130)
+    self.assertEqual(self.helper.v_cruise_kph, 145)
 
   def test_disabling_slc_holds_the_visible_set_and_clears_the_hidden_ceiling(self):
     self.helper.initialize_v_cruise(self.cs, 130)
@@ -160,7 +172,7 @@ class TestMapCruise(unittest.TestCase):
     self.assertEqual(self.helper.v_cruise_kph, 60)
     self.limit = 120
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 91)
+    self.assertEqual(self.helper.v_cruise_kph, 120)
 
   def test_plus_minus_starts_at_displayed_speed_and_stays_bounded(self):
     self.helper.initialize_v_cruise(self.cs, 125)
@@ -170,10 +182,10 @@ class TestMapCruise(unittest.TestCase):
     self.assertEqual(self.helper.v_cruise_kph, 99)
     self.limit = 120
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 99)
+    self.assertEqual(self.helper.v_cruise_kph, 120)
     self.metric = False
     self.tap(ButtonType.accelCruise)
-    self.assertEqual(self.helper.v_cruise_kph, 99 + IMPERIAL_INCREMENT)
+    self.assertEqual(self.helper.v_cruise_kph, 120 + IMPERIAL_INCREMENT)
     self.limit = 80
     self.tick()
     for n in range(1, 5):
@@ -182,9 +194,9 @@ class TestMapCruise(unittest.TestCase):
       self.assertEqual(self.helper.map_cruise.state(True), 'paused')
     self.limit = 120
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 86.4)
+    self.assertEqual(self.helper.v_cruise_kph, 120)
 
-  def test_tap_back_to_the_target_clears_override_and_replaces_hidden_maximum(self):
+  def test_tap_back_to_the_target_clears_override_without_pinning_set(self):
     self.limit = 100
     self.engage(85)
     self.tap(ButtonType.accelCruise)
@@ -195,7 +207,20 @@ class TestMapCruise(unittest.TestCase):
     self.assertIs(self.helper.map_cruise.driver_speed_override, False)
     self.limit = 120
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 100)
+    self.assertEqual(self.helper.v_cruise_kph, 120)
+
+  def test_five_up_and_back_to_110_does_not_pin_the_next_120(self):
+    self.limit = 110
+    self.engage(108)
+    for button, expected in [(ButtonType.accelCruise, 115), (ButtonType.decelCruise, 110)]:
+      self.tick(button, True)
+      self.tick(ticks=51)
+      self.tick(button, False)
+      self.assertEqual(self.helper.v_cruise_kph, expected)
+    self.limit = 120
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 120)
+    self.assertFalse(self.helper.map_cruise.driver_speed_override)
 
   def test_new_lower_limit_after_dropout_wins_and_toggle_resets_override(self):
     self.limit = 100
@@ -224,14 +249,15 @@ class TestMapCruise(unittest.TestCase):
     self.tap(ButtonType.accelCruise)
     self.assertEqual(self.helper.v_cruise_kph, 71)
 
-  def test_no_map_adjustment_becomes_new_driver_maximum(self):
+  def test_manual_adjustment_during_map_loss_expires_at_first_limit(self):
     self.helper.initialize_v_cruise(self.cs, 130)
     self.tick()
     self.limit = None
     self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 49)
     self.limit = 120
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 49)
+    self.assertEqual(self.helper.v_cruise_kph, 120)
 
   def test_long_button_hold_and_explicit_set_with_pedal(self):
     self.helper.initialize_v_cruise(self.cs, 130)

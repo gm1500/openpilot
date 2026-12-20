@@ -32,6 +32,8 @@ struct MapSpeedLimit @0x81c2f05a394cf4af {
   matchedWayId @17 :UInt64;
   nextSpeedLimitAdvisory @18 :Bool; # preview is a recommendation, not a posted legal limit
   nextSpeedLimitMerge @19 :Bool; # unique unrestricted ramp -> aligned highway, model confirmed
+  noSpeedLimit @20 :Bool; # positively matched road without a limit or advisory, never a missing fix
+  limitStartMonoTime @21 :UInt64; # start of an uninterrupted run of connected ways with the same posted limit
   enum ZoneType {
     none @0;
     construction @1;
@@ -58,6 +60,7 @@ struct MapCruiseState @0xaedffd8f31e7b55d {
     paused @3;
     waiting @4;
     unsupported @5;
+    fallback @6; # matched road with no mapped speed, SET uses Initial Max Speed
   }
 }
 

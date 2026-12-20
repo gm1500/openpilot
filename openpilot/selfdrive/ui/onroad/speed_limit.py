@@ -61,7 +61,7 @@ def draw_speed_limit(rect: rl.Rectangle, speed_limit: float | None, set_speed: f
   rl.draw_rectangle_rounded(subtext, 0.2, 8, rl.Color(0, 0, 0, 166))
   text('–' if set_speed is None else str(round(set_speed)), 212, 61, 46, set_color)
   labels = {'active': 'MAP ON', 'armed': 'MAP READY', 'waiting': 'MAP WAIT', 'paused': 'MAP HOLD', 'off': 'MAP OFF',
-            'estimated': 'MAP EST'}
+            'estimated': 'MAP EST', 'fallback': 'MENU MAX'}
   if state in labels:
     color = (rl.Color(13, 248, 122, 255) if state in ('active', 'armed') else
              rl.Color(255, 200, 96, 255) if state != 'off' else rl.LIGHTGRAY)
@@ -108,7 +108,7 @@ class SpeedLimitButton(Widget):
       self._pulse_since = now
     self._pulse_limit = speed_limit
     elapsed = None if self._pulse_since is None else now - self._pulse_since
-    if speed_limit is None and ui_state.map_cruise_supported and ui_state.map_cruise_enabled:
+    if speed_limit is None and ui_state.map_cruise_supported and ui_state.map_cruise_enabled and state != 'fallback':
       state = 'waiting'
     draw_speed_limit(rect, speed_limit, self.set_speed, ui_state.is_metric, self.set_color, state, elapsed,
                      advisory=advisory,

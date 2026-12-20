@@ -20,7 +20,7 @@ from opendbc.car.car_helpers import get_car, interfaces
 from opendbc.car.interfaces import CarInterfaceBase, RadarInterfaceBase
 from openpilot.selfdrive.pandad import can_capnp_to_list, can_list_to_can_capnp
 from openpilot.selfdrive.car.cruise import VCruiseHelper
-from openpilot.selfdrive.car.map_cruise import read_map_speed, read_map_preview
+from openpilot.selfdrive.car.map_cruise import read_map_match, read_map_preview
 from openpilot.selfdrive.car.slc_settings import SLCSettings
 
 REPLAY = "REPLAY" in os.environ
@@ -188,11 +188,12 @@ class Car:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
     now = self.can_log_mono_time * 1e-9 if REPLAY else time.monotonic()
-    map_speed, gps_time = read_map_speed(self.sm, now, replay=REPLAY)
+    map_speed, gps_time, map_road = read_map_match(self.sm, now, replay=REPLAY)
     # Logs predating SLC retain the original manual button behavior.
     map_enabled = self.map_cruise_enabled and (not REPLAY or self.sm.seen['mapSpeedLimit'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric,
                                       map_enabled=map_enabled, map_speed=map_speed, map_gps_time=gps_time, now=now,
+                                      map_road=map_road, initial_speed=self.initial_cruise_speed,
                                       slc_settings=self.slc_settings, map_preview=read_map_preview(self.sm, now, replay=REPLAY))
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on
