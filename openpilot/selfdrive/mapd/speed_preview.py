@@ -19,7 +19,6 @@ class SpeedPreview:
   distance: float
   way_id: int
   advisory: bool = False
-  merge: bool = False
 
 
 @dataclass(frozen=True)
@@ -81,37 +80,6 @@ def preview_speed(road, forward, local_time):
   if advisory is not None and legal is None:
     return advisory, True
   return legal, False
-
-
-def merge_geometry_ready(tracker, match, road, forward, entry, prediction, points, speed):
-  """Accelerate only on a straightened, unique approach to a highway merge."""
-  if prediction is None or len(prediction.points) < 4 or np.median(prediction.std) > 3.0:
-    return False
-  nodes = tracker._nodes[id(road)]
-  following = [i for i, (_, along) in enumerate(nodes) if (along - entry) * (1 if forward else -1) >= -.1]
-  if not forward:
-    following.reverse()
-  if len(following) < 2:
-    return False
-  a, b = (road.geometry[i] for i in following[:2])
-  east, north = offset_metres(*b, GpsFix(*a, None, 0., 0.))
-  heading = math.degrees(math.atan2(east, north))
-  if match.bearing is None or abs((heading - match.bearing + 180) % 360 - 180) > 15:
-    return False
-  distances, xy = zip(*points, strict=True)
-  if distances[-1] < prediction.distances[-1]:
-    return False
-  xy = np.asarray(xy)
-  expected = np.column_stack([np.interp(prediction.distances, distances, xy[:, i]) for i in range(2)])
-  if np.max(np.linalg.norm(expected - prediction.points, axis=1)) > 8.0:
-    return False
-  steps = np.diff(prediction.points, axis=0)
-  lengths = np.linalg.norm(steps, axis=1)
-  if np.min(lengths) < 1.0:
-    return False
-  headings = np.unwrap(np.arctan2(steps[:, 0], steps[:, 1]))
-  curvature = np.abs(np.diff(headings)) / ((lengths[:-1] + lengths[1:]) / 2)
-  return bool(np.max(curvature) * speed ** 2 <= 1.5)
 
 
 class SpeedPreviewer:
@@ -183,11 +151,10 @@ class SpeedPreviewer:
     # Ramp pieces can span several hundred metres. Advanced SLC applies a
     # qualified preview as soon as it is available within this search distance.
     maximum = 1000. if current is None or advisory_ramp else 300.
-    receiving = {}
     routes = []
     origin = fix
 
-    def walk(road, forward, along, distance, points, target, visited, unique):
+    def walk(road, forward, along, distance, points, target, visited):
       if len(routes) >= 16 or len(visited) > 16:
         routes.append((points, None))
         return
@@ -216,7 +183,7 @@ class SpeedPreviewer:
           return
         for other, direction, entry in exits:
           if other == road:
-            walk(road, forward, along, distance, points, target, visited, unique and len(exits) == 1)
+            walk(road, forward, along, distance, points, target, visited)
           elif id(other) not in visited:
             speed, advisory = preview_speed(other, direction, tracker._local_time)
             unknown = speed is None and (not other.tags.get('highway', '').endswith('_link') or
@@ -228,20 +195,16 @@ class SpeedPreviewer:
             else:
               upcoming = target
               if target is None and speed is not None and (current is None or abs(speed - current) > .01):
-                merging = (unique and len(exits) == 1 and current is None and not advisory and
-                           other.tags.get('highway') in ('motorway', 'trunk') and len(allowed_directions(other)) == 1 and
-                           not any(k.startswith('maxspeed:advisory') for k in other.tags))
-                upcoming = SpeedPreview(speed, distance, other.way_id, advisory, merging)
-                receiving[other.way_id] = other, direction, entry
-              walk(other, direction, entry, distance, points, upcoming, visited | {id(other)}, unique and len(exits) == 1)
+                upcoming = SpeedPreview(speed, distance, other.way_id, advisory)
+              walk(other, direction, entry, distance, points, upcoming, visited | {id(other)})
         return
       routes.append((points, target))
 
     start = np.array(offset_metres(*match.position, origin))
-    walk(match.road, match.forward, match.along, 0., [(0., start)], None, {id(match.road)}, True)
+    walk(match.road, match.forward, match.along, 0., [(0., start)], None, {id(match.road)})
     if not routes or len(routes) > 16:
       return None
-    targets = {(r[1].way_id, r[1].speed, round(r[1].distance, 1), r[1].advisory, r[1].merge) if r[1] else None for r in routes}
+    targets = {(t.way_id, t.speed, round(t.distance, 1), t.advisory) if t else None for _, t in routes}
     if len(targets) == 1:
       target = routes[0][1]
     else:
@@ -280,9 +243,4 @@ class SpeedPreviewer:
     # The advance is observed wheel motion to the model's capture time. Future
     # model travel may select a candidate but never advances the boundary clock.
     advance = float(np.linalg.norm(prediction.origin)) if prediction is not None else 0.
-    if target.merge:
-      road, direction, entry = receiving[target.way_id]
-      route_points = next(points for points, candidate in routes if candidate == target)
-      ready = fix.speed >= 10.0 and merge_geometry_ready(tracker, match, road, direction, entry, prediction, route_points, target.speed)
-      target = replace(target, merge=ready)
     return replace(target, distance=max(0., target.distance - advance))

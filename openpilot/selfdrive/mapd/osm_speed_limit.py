@@ -373,20 +373,6 @@ class RoadTracker:
       if len(options) == 1:
         self._continuations[id(road), forward] = options[0]
 
-  def joined(self, previous: RoadMatch, current: RoadMatch) -> bool:
-    """Only carry a speed selection along the same directed way or a direct continuation."""
-    if previous.forward is None or current.forward is None:
-      return False
-    before, after = previous.road, current.road
-    if before.way_id == after.way_id:
-      return previous.forward == current.forward and (before is after or same_directed_way(before, after))
-    if before.node_ids and after.node_ids:
-      # A turn at a shared junction is not a continuation of the same stretch.
-      return (before.node_ids[-1 if previous.forward else 0] == after.node_ids[0 if current.forward else -1] and
-              previous.bearing is not None and current.bearing is not None and
-              abs((current.bearing - previous.bearing + 180) % 360 - 180) <= 15.)
-    return self._continuations.get((id(before), previous.forward)) == (after, current.forward)
-
   def _offline_progress(self, previous: RoadMatch, current: RoadMatch, maximum: float) -> float | None:
     if current.distance > 15 or current.heading_error is None or current.heading_error > 12:
       return None
@@ -635,45 +621,6 @@ class RoadTracker:
             pending.append((exit_node, distance + step, hops + 1))
     return None
 
-  def merge_limit(self, match: RoadMatch, fix: GpsFix) -> tuple[float | None, float]:
-    """Look ahead from an untagged ramp along one directed continuation only."""
-    road, forward, along = match.road, match.forward, match.along
-    maximum = min(250., max(40., fix.speed * 8.))
-    distance = 0.
-    visited = set()
-    for _ in range(8):
-      if (forward is None or not road.tags.get('highway', '').endswith('_link') or
-          any(k == 'maxspeed' or k.startswith('maxspeed:') for k in road.tags) or id(road) in visited):
-        return None, 0.
-      visited.add(id(road))
-      nodes = self._nodes[id(road)]
-      length = nodes[-1][1]
-      next_road = None
-      for node, position in (nodes if forward else reversed(nodes)):
-        step = (position - along) * (1 if forward else -1)
-        if step < -.1:
-          continue
-        continuations = []
-        if (length - position if forward else position) > .1:
-          continuations.append((road, forward, position))
-        for other, direction, entry in self._connections.get(node, ()):
-          remaining = self._nodes[id(other)][-1][1] - entry if direction else entry
-          if other != road and remaining > .1:
-            continuations.append((other, direction, entry))
-        if len(continuations) > 1:
-          return None, 0.  # an interior junction is a fork too
-        if continuations and continuations[0][0] != road:
-          distance += max(0., step)
-          next_road = continuations[0]
-          break
-      if next_road is None or distance > maximum:
-        return None, 0.
-      road, forward, along = next_road
-      limit = road_speed(road.tags, forward, local_time=self._local_time)
-      if limit is not None:
-        return limit, distance
-    return None, 0.
-
   def update(self, roads: tuple[Road, ...], fix: GpsFix, local_time: datetime | None = None) -> RoadMatch | None:
     # Aware datetime equality compares UTC instants. Crossing a timezone can
     # change a schedule at the same instant, so compare civil time and offset.
@@ -829,8 +776,6 @@ class OSMSpeedLimit:
     self._network_generation = 0
     self.speed_match: RoadMatch | None = None
     self.no_speed_limit = False
-    self.limit_start_ns = 0
-    self._last_limit = None
     self.speed_source = 'none'
     self.zone_type = 'none'
     self.zone_source = ''
@@ -894,8 +839,8 @@ class OSMSpeedLimit:
     if changed:
       self._wake.set()
 
-  def update(self, fix: GpsFix | None, now: float, *, advance=False, prediction=None) -> tuple[GpsFix, float | None, float | None, float] | None:
-    previous = self.speed_match
+  def update(self, fix: GpsFix | None, now: float, *, advance=False, prediction=None) -> tuple[GpsFix, float | None, float | None] | None:
+    """Return current-road speeds only. Advanced lookahead is published separately in preview."""
     self.speed_match = None
     self.no_speed_limit = False
     self.speed_source = 'none'
@@ -971,12 +916,9 @@ class OSMSpeedLimit:
       in_coverage = math.hypot(*offset_metres(fix.latitude, fix.longitude, zone_centre)) < ZONE_RADIUS - 50
       if in_coverage:
         restriction = zone_limit(zones, match, self.clock.utc(now), now - zones_at < ZONE_TTL)
-    ahead = 0.
-    if not advance and match is not None and speed is None and advisory is None and restriction is None:
-      speed, ahead = tracker.merge_limit(match, fix)
     if advance and restriction is None and not unresolved and 0 <= now - gps_time <= GPS_MAX_AGE:
       self.preview = self._previewer.update(tracker, match, fix, prediction)
-    if match is not None and speed is not None and ahead == 0.:
+    if match is not None and speed is not None:
       self.zone_type = road_zone(match.road.tags, match.forward, match.local_time)
     if restriction is not None:
       self.zone_source = restriction.source
@@ -986,24 +928,15 @@ class OSMSpeedLimit:
         speed = advisory = None
         self.zone_type = 'none'
       elif speed is None or restriction.speed <= speed:
-        speed, advisory, ahead = restriction.speed, None, 0.
+        speed, advisory = restriction.speed, None
         self.zone_type = restriction.kind
-    # A failed lookup, unsupported speed tags and unresolved restrictions are
-    # all unknown. Only a positive current-road match can select the menu speed.
+    # Distinguish a confirmed untagged road from a failed lookup or unresolved restriction.
     if match is not None and match.road.way_id > 0 and match.forward is not None:
       tags = match.road.tags
       self.no_speed_limit = (speed is None and advisory is None and restriction is None and
                              tags.get('maxspeed', 'none') == 'none' and not any(k.startswith('maxspeed:') for k in tags) and
                              tags.get('school_zone') != 'yes' and tags.get('hazard') != 'school_zone')
-    # Keep a run identifier across publisher cycles so a missed intermediate
-    # way cannot carry an override over a different or unknown limit.
-    if speed is None or ahead or match is None or not match.road.way_id:
-      self.limit_start_ns = 0
-    elif (not self.limit_start_ns or previous is None or speed != self._last_limit or
-          not tracker.joined(previous, match)):
-      self.limit_start_ns = int(now * 1e9)
-    self._last_limit = speed
-    return fix, speed, advisory, ahead
+    return fix, speed, advisory
 
   def _run(self):
     from openpilot.common.realtime import drop_realtime

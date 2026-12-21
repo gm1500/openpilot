@@ -173,7 +173,7 @@ def test_packed_ramp_rejects_inferred_forks_and_restrictions(issue):
 
 @pytest.mark.parametrize('offline', [False, True])
 @pytest.mark.parametrize('boundary', [80., 600.])
-def test_advisory_only_ramp_previews_legal_limit_without_qualifying_early_raise(offline, boundary):
+def test_advisory_only_ramp_previews_receiving_legal_limit(offline, boundary):
   ramp = polyline([(0, -100), (0, boundary)], None, 1, highway='motorway_link', oneway='yes')
   ramp = replace(ramp, tags={**ramp.tags, 'maxspeed:advisory': '40'})
   receiving = polyline([(0, boundary), (0, 1200)], '100', 2, highway='motorway', oneway='yes')
@@ -181,7 +181,7 @@ def test_advisory_only_ramp_previews_legal_limit_without_qualifying_early_raise(
   target = preview(roads, straight_prediction(), offline=offline)
   assert target.speed == pytest.approx(100 / 3.6)
   assert target.distance == pytest.approx(boundary)
-  assert not target.advisory and not target.merge
+  assert not target.advisory
 
 
 @pytest.mark.parametrize('issue', ['non_ramp', 'legal_limit', 'unresolved_legal'])
@@ -227,24 +227,35 @@ def test_model_selects_only_a_distinguishable_connected_fork():
   assert preview((roads[0], roads[1], duplicate), fork_path()) is None
 
 
+def test_untagged_ramp_fork_requires_a_route_even_when_both_highways_have_the_same_speed():
+  roads = (polyline([(0, -100), (0, 40)], None, 1, highway='motorway_link', oneway='yes'),
+           polyline([(0, 40), (200, 240)], '100', 2, highway='motorway', oneway='yes'),
+           polyline([(0, 40), (-200, 240)], '100', 3, highway='motorway', oneway='yes'))
+  assert preview(roads) is None
+  assert preview(roads, fork_path()).way_id == 2
+  assert preview(roads, fork_path(False)).way_id == 3
+
+
 @pytest.mark.parametrize('change', [{'stationary': True}, {'speed': -10.}, {'bearing': 25.}, {'motion_bearing': 25.},
                                    {'longitude': point(20, 0)[1]}])
 def test_motion_and_match_quality_gate(change):
   assert preview(pair(), **change) is None
 
 
-def test_provider_keeps_actual_limit_separate_and_defaults_to_legacy():
+def test_provider_publishes_receiving_limit_only_as_an_advanced_preview():
   ramp, receiving = pair(speed=None)
   ramp = replace(ramp, tags={**ramp.tags, 'highway': 'primary_link'})
   fix = osm.GpsFix(*point(0, 0), 0., 3., 100., speed=20.)
   service = osm.OSMSpeedLimit()
   service._thread = Mock()
   service._cache = (ramp, receiving), fix, 100.
-  assert service.update(fix, 100.)[1] == pytest.approx(70 / 3.6)
+  assert service.update(fix, 100.)[1:] == (None, None)
   assert service.preview is None
-  sample = service.update(fix, 100., advance=True)
-  assert sample[1:3] == (None, None)
+  assert service.update(fix, 100., advance=True)[1:] == (None, None)
   assert service.preview.way_id == 2
+  assert service.preview.speed == pytest.approx(70 / 3.6)
+  assert service.update(fix, 100., advance=False)[1:] == (None, None)
+  assert service.preview is None
 
 
 class SM(dict):
@@ -289,7 +300,7 @@ def test_advisory_on_connected_ramp_is_previewed():
   first, second = pair(speed=None, next_speed=None, highway='motorway_link')
   second = replace(second, tags={**second.tags, 'maxspeed:advisory': '40'})
   target = preview((first, second))
-  assert target.advisory and not target.merge
+  assert target.advisory
   assert target.speed == pytest.approx(40 / 3.6)
   assert target.distance == pytest.approx(80.)
 
@@ -306,39 +317,16 @@ def test_unknown_ramp_chain_can_find_limit_beyond_old_search_horizon():
            polyline([(0, 800), (0, 1200)], '60', 3, highway='secondary', oneway='yes')]
   target = preview(roads)
   assert target.speed == pytest.approx(60 / 3.6) and target.distance == pytest.approx(800.)
-  assert not target.merge
 
 
 @pytest.mark.parametrize('offline', [False, True])
-def test_unique_straight_highway_merge_is_explicitly_qualified(offline):
+def test_unique_highway_preview_uses_only_measured_progress(offline):
   ramp, highway = pair(speed=None, next_speed='100')
   ramp = replace(ramp, tags={**ramp.tags, 'highway': 'motorway_link'})
   highway = replace(highway, tags={**highway.tags, 'highway': 'motorway'})
   roads = packed((ramp, highway)) if offline else (ramp, highway)
-  target = preview(roads, straight_prediction(), offline=offline)
-  assert target.merge and target.speed == pytest.approx(100 / 3.6)
-
-
-@pytest.mark.parametrize('issue', ['no_model', 'uncertain', 'off_path', 'curve', 'current_limit', 'receiving_advisory', 'slow'])
-def test_unproven_or_restricted_merge_cannot_raise_target_early(issue):
-  ramp, highway = pair(speed=None, next_speed='100')
-  ramp = replace(ramp, tags={**ramp.tags, 'highway': 'motorway_link'})
-  highway = replace(highway, tags={**highway.tags, 'highway': 'motorway'})
-  prediction = straight_prediction()
-  changes = {}
-  if issue == 'no_model':
-    prediction = None
-  elif issue == 'uncertain':
-    prediction = replace(prediction, std=np.full(4, 4.))
-  elif issue == 'off_path':
-    prediction = replace(prediction, points=prediction.points + [20., 0.])
-  elif issue == 'curve':
-    prediction = replace(prediction, points=np.column_stack(([0., 1., 5., 12.], prediction.distances)))
-  elif issue == 'current_limit':
-    ramp = replace(ramp, tags={**ramp.tags, 'maxspeed': '60'})
-  elif issue == 'receiving_advisory':
-    highway = replace(highway, tags={**highway.tags, 'maxspeed:advisory': '70'})
-  else:
-    changes['speed'] = 9.
-  target = preview((ramp, highway), prediction, **changes)
-  assert target is None or not target.merge
+  prediction = replace(straight_prediction(), origin=np.array([0., 4.]))
+  for path, distance in ((None, 80.), (prediction, 76.)):
+    target = preview(roads, path, offline=offline)
+    assert target.way_id == 2 and target.speed == pytest.approx(100 / 3.6)
+    assert target.distance == pytest.approx(distance)

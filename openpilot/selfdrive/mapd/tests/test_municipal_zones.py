@@ -119,7 +119,7 @@ class TestMunicipalZones(unittest.TestCase):
       self.assertEqual(service.zone_type, 'none')
       self.assertEqual(service.zone_source, '')
       service._zone_cache = self.zones, self.fix, -1000.
-      self.assertEqual(service.update(self.fix, 100.)[1:], (None, None, 0.))
+      self.assertEqual(service.update(self.fix, 100.)[1:], (None, None))
 
   def test_unknown_or_lower_osm_restriction_cannot_be_relaxed(self):
     service = OSMSpeedLimit()

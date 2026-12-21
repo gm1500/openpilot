@@ -48,7 +48,7 @@ class TestOSMSpeedLimit(unittest.TestCase):
     self.sample = service.update(fix, now)
     if self.sample is None or self.sample[0].bearing is None:
       return None
-    _, legal, advisory, _ = self.sample
+    _, legal, advisory = self.sample
     return legal if legal is not None else advisory
 
   def cached_service(self, roads=None):
@@ -606,41 +606,33 @@ class TestOSMSpeedLimit(unittest.TestCase):
     for _ in range(10):
       self.assertIsNone(tracker.update(tuple(replace(r) for r in roads), fix))
 
-  def test_unique_untagged_ramp_looks_ahead_with_time_and_distance_bounds(self):
-    ramp = polyline([(0, -400), (0, 0)], None, way_id=1, highway='motorway_link', oneway='yes')
-    short = polyline([(0, 0), (0, 10)], None, way_id=2, highway='motorway_link', oneway='yes')
-    destination = polyline([(0, 10), (0, 200)], '70', way_id=3, highway='secondary', oneway='yes')
-    roads = (ramp, short, destination)
-    for y, speed, expected in ((-200, 30., 70 / 3.6), (-250, 40., None), (-200, 20., None), (-20, 0., 70 / 3.6)):
-      tracker = osm.RoadTracker()
-      fix = osm.GpsFix(*point(0, y), 0., 3., 100., speed=speed)
-      match = tracker.update(roads, fix)
-      limit, distance = tracker.merge_limit(match, fix)
-      if expected is None:
-        self.assertIsNone(limit)
-      else:
-        self.assertAlmostEqual(limit, expected)
-      self.assertAlmostEqual(distance, 10 - y if expected is not None else 0.)
+  def test_untagged_ramp_never_advertises_receiving_limit_as_current_at_endpoint(self):
+    # At the shared node, heading still puts us on the ramp. A zero distance
+    # to the next road is insufficient evidence of a new current limit.
+    ramp = polyline([(0, -200), (0, 0)], None, way_id=1, highway='motorway_link', oneway='yes')
+    destination = polyline([(0, 0), (200, 0)], '100', way_id=2, highway='motorway', oneway='yes')
+    for advance in (False, True):
+      service = self.cached_service((ramp, destination))
+      for i, y in enumerate((-50, -30, -10, 0)):
+        with self.subTest(advance=advance, y=y):
+          fix = osm.GpsFix(*point(0, y), 0., 3., 100. + i, speed=20.)
+          sample = service.update(fix, fix.timestamp, advance=advance)
+          self.assertEqual(service.speed_match.road.way_id, 1)
+          self.assertEqual(sample[1:3], (None, None))
+          self.assertTrue(service.no_speed_limit)
+          if advance:
+            self.assertEqual(service.preview.way_id, 2)
+            self.assertAlmostEqual(service.preview.speed, 100 / 3.6)
+            self.assertAlmostEqual(service.preview.distance, -y)
+          else:
+            self.assertIsNone(service.preview)
 
-  def test_merge_lookahead_stops_at_forks_restrictions_and_missing_nodes(self):
-    ramp = polyline([(0, -300), (0, -100), (0, 0)], None, way_id=1, highway='motorway_link', oneway='yes')
-    destination = polyline([(0, 0), (0, 200)], '70', way_id=2, highway='secondary', oneway='yes')
-    fork = polyline([(0, -100), (80, 50)], '40', way_id=3, highway='motorway_link', oneway='yes')
-    at_end = polyline([(0, 0), (100, 200)], '50', way_id=4, highway='motorway_link', oneway='yes')
-    cases = ((ramp, destination, fork), (ramp, destination, at_end),
-             (replace(ramp, node_ids=()), destination),
-             (replace(ramp, tags={**ramp.tags, 'maxspeed:advisory': '40'}), destination),
-             (replace(ramp, tags={**ramp.tags, 'maxspeed:conditional': '50 @ wet'}), destination),
-             (replace(ramp, tags={**ramp.tags, 'maxspeed': '60'}), destination),
-             (replace(ramp, tags={**ramp.tags, 'highway': 'secondary'}), destination),
-             (ramp, replace(destination, tags={**destination.tags, 'maxspeed:conditional': '50 @ wet'})),
-             (ramp, replace(destination, tags={**destination.tags, 'oneway': '-1'})))
-    fix = osm.GpsFix(*point(0, -150), 0., 3., 100., speed=30.)
-    for roads in cases:
-      tracker = osm.RoadTracker()
-      match = tracker.update(roads, fix)
-      self.assertIsNotNone(match)
-      self.assertEqual(tracker.merge_limit(match, fix), (None, 0.))
+      fix = osm.GpsFix(*point(10, 0), 90., 3., 104., speed=20.)
+      sample = service.update(fix, fix.timestamp, advance=advance)
+      self.assertEqual(service.speed_match.road.way_id, 2)
+      self.assertAlmostEqual(sample[1], 100 / 3.6)
+      self.assertFalse(service.no_speed_limit)
+      self.assertIsNone(service.preview)
 
   def test_onramp_advisory_clears_when_merging_to_mainline(self):
     main = polyline([(0, -100), (0, 0), (0, 100)], '100', way_id=1, oneway='yes')
@@ -697,7 +689,7 @@ class TestOSMSpeedLimit(unittest.TestCase):
       value = self.update_service(service, fix, stamp)
       if expected is None:
         self.assertIsNone(value)
-        self.assertEqual(self.sample[1:], (None, None, 0.))
+        self.assertEqual(self.sample[1:], (None, None))
       else:
         self.assertAlmostEqual(value, expected / 3.6)
       self.assertEqual(self.sample[0], fix)
@@ -803,7 +795,7 @@ class TestOSMSpeedLimit(unittest.TestCase):
     service._cache = (road('40'), road('60')), self.fix, 100.
     moved = replace(self.fix, timestamp=101.)
     self.assertIsNone(self.update_service(service, moved, 101.))
-    self.assertEqual(self.sample, (moved, None, None, 0.))
+    self.assertEqual(self.sample, (moved, None, None))
 
   def test_cache_expiry_and_coverage_do_not_reuse_previous_limit(self):
     service = self.cached_service()

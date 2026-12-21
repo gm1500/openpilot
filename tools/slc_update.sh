@@ -10,13 +10,16 @@ if ! flock -n 9; then
   exit 1
 fi
 exec > >(tee -a /data/slc-update.log) 2>&1
-target="${1:-sierra-plus}"
-if [[ -z "${1:-}" && "$(git branch --show-current)" == "sierra-plus-154" ]]; then
-  target="sierra-plus-154"
-fi
+target="${1:-$(git branch --show-current)}"
 case "$target" in
-  sierra-plus|sierra-plus-154) ;;
-  *) echo "[ERROR] Unsupported update branch: $target" >&2; exit 1 ;;
+  sierra-plus|sierra-plus-154|sierra-plus-slc) ;;
+  *)
+    if [[ -n "${1:-}" ]]; then
+      echo "[ERROR] Unsupported update branch: $target" >&2
+      exit 1
+    fi
+    target="sierra-plus"
+    ;;
 esac
 echo "[START] $(date -Is) - SLC update on $target"
 if [[ -n "$(git status --porcelain --untracked-files=no)" ]]; then
@@ -159,7 +162,7 @@ python - "$target" <<'PY'
 import sys
 from openpilot.common.params import Params
 p = Params()
-if sys.argv[1] == 'sierra-plus-154':
+if sys.argv[1] in ('sierra-plus-154', 'sierra-plus-slc'):
   for key in ('LanePolicyEnabled', 'NudgelessLaneChange', 'AolNudgelessLaneChange'):
     p.check_key(key)
 for key in ('MapCruiseEnabled', 'SlcOffsetType', 'SlcOffsetValue', 'SlcAdvancedSpeedLimit', 'InitialCruiseSpeedKph',

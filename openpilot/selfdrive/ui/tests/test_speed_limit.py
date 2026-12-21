@@ -97,6 +97,29 @@ def test_recovery_display_preserves_missing_preview_and_disabled_states(monkeypa
   assert draw.call_args.kwargs['advisory'] is (preview is not None)
 
 
+@pytest.mark.parametrize('enabled,supported,expected_state', [(False, True, 'off'), (True, False, 'unsupported')])
+@pytest.mark.parametrize('current', [None, 80/3.6])
+def test_switching_off_slc_drops_cached_preview_immediately(monkeypatch, enabled, supported, expected_state, current):
+  state = NS(map_cruise_state='active', map_cruise_enabled=True, map_cruise_supported=True, map_cruise_pulsing=True,
+             speed_limit=current, speed_limit_is_advisory=False, speed_limit_preview=60/3.6, speed_limit_preview_advisory=True,
+             is_metric=True, sm={'mapSpeedLimit': NS(positionEstimated=False, zoneType='construction')})
+  monkeypatch.setattr(ui, 'ui_state', state)
+  draw = Mock()
+  monkeypatch.setattr(ui, 'draw_speed_limit', draw)
+  monkeypatch.setattr(ui.rl, 'get_time', lambda: 100.)
+  button = ui.SpeedLimitButton()
+  rect = rl.Rectangle(0, 0, 180, 204)
+  button._render(rect)
+  assert draw.call_args.args[1] == 60/3.6
+  assert draw.call_args.args[6] == 0.
+  # The previous controller packet may still be fresh after a local toggle.
+  state.map_cruise_enabled, state.map_cruise_supported = enabled, supported
+  button._render(rect)
+  assert draw.call_args.args[1] == current
+  assert draw.call_args.args[5:7] == (expected_state, None)
+  assert draw.call_args.kwargs == {'advisory': False, 'zone_type': 'construction'}
+
+
 @pytest.mark.parametrize('state,label', [('waiting', 'MAP WAIT'), ('fallback', 'MENU MAX')])
 def test_missing_limit_keeps_actual_set_separate_from_the_sign(monkeypatch, state, label):
   texts = []

@@ -173,7 +173,7 @@ class TestTimedRoadIntegration(unittest.TestCase):
     self.assertAlmostEqual(result[1], 30 / 3.6)
     service._cache = (replace(self.road, tags={**self.road.tags, 'maxspeed:conditional': '30 @ school_days',
                                              'maxspeed:advisory': '40'}),), self.fix, 100.
-    self.assertEqual(service.update(fix, 100.)[1:], (None, None, 0.))
+    self.assertEqual(service.update(fix, 100.)[1:], (None, None))
 
   def test_same_utc_in_new_timezone_uses_new_civil_schedule(self):
     tracker = RoadTracker()
@@ -194,7 +194,7 @@ class TestTimedRoadIntegration(unittest.TestCase):
     service = OSMSpeedLimit()
     service._thread = Mock()
     service._cache = (self.road,), self.fix, 100.
-    self.assertEqual(service.update(self.fix, 100.)[1:], (None, None, 0.))
+    self.assertEqual(service.update(self.fix, 100.)[1:], (None, None))
 
 
 class TestZoneLabels(unittest.TestCase):

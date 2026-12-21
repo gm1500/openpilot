@@ -48,10 +48,10 @@ def main():
                      advisory_kph=round(advisory * 3.6, 3) if advisory is not None else None)
       previous_speed_source = speed_source
     msg = messaging.new_message('mapSpeedLimit')
-    msg.valid = sample is not None and (any(speed is not None for speed in sample[1:3]) or provider.preview is not None or
+    msg.valid = sample is not None and (any(speed is not None for speed in sample[1:]) or provider.preview is not None or
                                        provider.no_speed_limit)
     if sample is not None:
-      fix, limit, advisory, ahead = sample
+      fix, limit, advisory = sample
       msg.mapSpeedLimit.speedLimit = limit or 0.
       msg.mapSpeedLimit.zoneType = provider.zone_type
       msg.mapSpeedLimit.zoneSource = provider.zone_source
@@ -60,10 +60,8 @@ def main():
       msg.mapSpeedLimit.positionEstimated = fix.estimated
       msg.mapSpeedLimit.positionMonoTime = int(fix.timestamp * 1e9)
       msg.mapSpeedLimit.headingValid = fix.bearing is not None
-      msg.mapSpeedLimit.distanceAhead = ahead
       msg.mapSpeedLimit.matchedWayId = provider.speed_match.road.way_id if provider.speed_match is not None else 0
       msg.mapSpeedLimit.noSpeedLimit = provider.no_speed_limit
-      msg.mapSpeedLimit.limitStartMonoTime = provider.limit_start_ns
       if provider.preview is not None:
         preview = provider.preview
         msg.mapSpeedLimit.nextSpeedLimitValid = True
@@ -71,7 +69,6 @@ def main():
         msg.mapSpeedLimit.nextSpeedLimitDistance = preview.distance
         msg.mapSpeedLimit.nextSpeedLimitWayId = preview.way_id
         msg.mapSpeedLimit.nextSpeedLimitAdvisory = preview.advisory
-        msg.mapSpeedLimit.nextSpeedLimitMerge = preview.merge
     pm.send('mapSpeedLimit', msg)
     rk.keep_time()
 

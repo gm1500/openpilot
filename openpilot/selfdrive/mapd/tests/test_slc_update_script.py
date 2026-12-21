@@ -28,6 +28,8 @@ with open(os.environ['UPDATE_CALLS'], 'a') as output:
   output.write(json.dumps([name, *args]) + '\\n')
 stage = os.environ.get('FAIL_STAGE')
 if name == 'git':
+  if args == ['branch', '--show-current']:
+    print(os.environ.get('CURRENT_BRANCH', 'sierra-plus'))
   if args[0] == 'status' and stage == 'dirty':
     print(' M modified.py')
   if stage == 'fetch' and args[0] == 'fetch':
@@ -147,14 +149,25 @@ state.write_text(json.dumps(packages))
   return run
 
 
-@pytest.mark.parametrize('branch', ['sierra-plus', 'sierra-plus-154'])
-def test_healthy_dependencies_are_verified_without_installing(updater, branch):
-  result, calls = updater(branch, healthy=True)
+@pytest.mark.parametrize('branch', ['sierra-plus', 'sierra-plus-154', 'sierra-plus-slc'])
+@pytest.mark.parametrize('explicit', [True, False])
+def test_healthy_dependencies_are_verified_without_installing(updater, branch, explicit):
+  result, calls = updater(branch, healthy=True) if explicit else updater(healthy=True, CURRENT_BRANCH=branch)
   assert result.returncode == 0, result.stdout + result.stderr
   assert ['git', 'fetch', '--no-tags', 'origin', f'refs/heads/{branch}:refs/remotes/origin/{branch}'] in calls
+  assert ['git', 'switch', branch] in calls
+  assert ['git', 'merge', '--ff-only', f'origin/{branch}'] in calls
   assert not any(call[0] == 'install' for call in calls)
   assert ['timezone', 53.5461, -113.4938] in calls
   assert calls[-2:] == [['sync'], ['sudo', 'reboot']]
+
+
+def test_unsupported_explicit_target_is_rejected_before_fetch(updater):
+  result, calls = updater('sierra-plus-test', CURRENT_BRANCH='sierra-plus-slc')
+  assert result.returncode != 0
+  assert 'Unsupported update branch' in result.stdout + result.stderr
+  assert not any(call[:2] == ['git', 'fetch'] for call in calls)
+  assert ['sudo', 'reboot'] not in calls
 
 
 def test_missing_dependencies_are_pinned_without_changing_existing_runtime(updater):

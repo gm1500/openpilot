@@ -4,11 +4,11 @@
 
 With SLC on, SET and RESUME choose the initial cruise speed. The map target is the speed shown on the SLC sign plus your configured offset. The sign can show a posted limit, a matched advisory when no posted limit is available, or a qualified Advanced SLC preview. The maximum cruise setting remains 145 km/h.
 
-- **SET** chooses the higher of your speed at the button event and the map target. When no usable map speed is available, SET compares your speed with **Initial Max Speed** instead. The menu speed has no offset. Speed drift after engagement does not change the setting.
+- **SET** chooses the higher of your speed at the button event and the map target. When no usable map speed is available, SET compares your speed with **Initial Max Speed** instead. On GM, SLC captures the speed and sign together when you release SET to engage. The menu speed has no offset. Speed drift after engagement does not change the setting.
 - **RESUME** recalls the last displayed cruise setting, even if your speed, the current map target, the preview or the menu speed differs. A previous setting is required.
 - **Advanced speed limit changes** treat a displayed preview as the advertised speed. SET uses this speed even when the current road has no speed tag. Initial Max Speed applies only when SLC has no usable speed. If the same number becomes the current limit, your selection carries through entry.
 - **While engaged**, a different advertised limit replaces the selected speed. If you started without a map speed, the first valid limit applies. A later gap holds your setting until a different limit appears. This applies to SET, RESUME and manual adjustments above or below the target.
-- **Manual adjustments** start from the displayed setting. Tap + or − for one display unit or hold for five-unit steps. With the accelerator down, a short SET/− makes a fresh selection. Turning SLC off leaves the displayed setting in place and clears map overrides.
+- **Manual adjustments** start from the displayed setting. Tap + or − for one display unit or hold for five-unit steps. While engaged, a short SET/− with the accelerator down captures your speed and the advertised limit when you press the button. You can release the pedal and button together. A new limit during the tap takes priority. Turning SLC off leaves the displayed setting in place and clears map overrides.
 - **On screen**, the sign shows the map speed before the offset and the number underneath shows the applied cruise speed. **MAP HOLD** indicates a higher override. **MENU MAX** indicates that SET used the menu speed. **MAP WAIT** indicates a gap without a usable speed. Tap the sign to toggle SLC.
 
 | Example with zero offset | Cruise setting |
@@ -38,7 +38,9 @@ The native planner still handles braking, following traffic and curve speed. Act
 
 ### Advanced speed limit changes
 
-The map service checks direction and connected road geometry. At a fork it can use a fresh model path to identify the more likely branch. This read-only comparison supplies no steering commands. It searches up to 300 m on ordinary roads and up to 1 km on untagged or advisory-only ramps. A new lower preview can reduce cruise immediately. A higher upcoming limit waits for entry when a current limit is known. On an untagged road, a displayed preview can raise cruise on explicit SET. It cannot raise cruise automatically before entry. Even with Advanced disabled, a predicted limit ahead on a ramp cannot release a lower cap. Map predictions can be wrong, particularly around exits and construction.
+The map service checks direction and connected road geometry. At a fork it can use a fresh model path to identify the more likely branch. This read-only comparison supplies no steering commands. It searches up to 300 m on ordinary roads and up to 1 km on untagged or advisory-only ramps. A new lower preview can reduce cruise immediately. A higher upcoming limit waits for entry when a current limit is known. On an untagged road, a displayed preview can raise cruise on explicit SET. It cannot raise cruise automatically before entry. With Advanced disabled, SLC uses only the current matched road. An untagged ramp cannot supply the next road’s speed before entry.
+
+If the preview disappears while the same posted speed remains, SLC keeps the preview for up to 0.5 seconds from its last map update. A different posted limit or a newly qualified preview takes effect immediately. A full gap hides the sign and holds your selected cruise speed. Map predictions can be wrong, particularly around exits and construction.
 
 ## Persistent downloads
 
@@ -102,7 +104,9 @@ Regional packages use the public `map-data.pfeifer.dev` service used by the upst
 
 ## Install / update
 
-Run while parked with stable power. The helper updates `sierra-plus-154`, updates submodules and LFS assets, verifies or repairs the pinned geographic-timezone dependencies, rebuilds the native parameter registry without build-cache reuse, verifies the new keys, checks the branch's AGNOS requirement, and reboots only after success. It never changes Sentry enable or shutdown preferences and never deletes footage or installed maps. It refuses tracked local changes or a pending shutdown.
+Run while parked with stable power. The commands below select `sierra-plus-slc`. With no branch argument, the helper stays on `sierra-plus-slc`, `sierra-plus-154` or `sierra-plus` if already checked out. From any other checkout it defaults to `sierra-plus`.
+
+The helper updates submodules and LFS assets, verifies or repairs the pinned geographic-timezone dependencies, rebuilds the native parameter registry without build-cache reuse, verifies the new keys, checks the branch's AGNOS requirement, and reboots only after success. It never changes Sentry enable or shutdown preferences and never deletes footage or installed maps. It refuses tracked local changes or a pending shutdown.
 
 AGNOS does not install new Python packages during an ordinary branch refresh.
 The parked helper checks `timezonefinder==8.2.0` and `tzdata==2026.6`, a real
@@ -117,9 +121,9 @@ use the normal branch updater to receive a consolidated history first.
 
 ```sh
 cd /data/openpilot &&
-git fetch origin sierra-plus-154 &&
+git fetch origin sierra-plus-slc &&
 git show FETCH_HEAD:tools/slc_update.sh > /tmp/slc-update.sh &&
-tmux new-session -s slc-update bash -ic 'bash /tmp/slc-update.sh sierra-plus-154; exec bash'
+tmux new-session -s slc-update bash -ic 'bash /tmp/slc-update.sh sierra-plus-slc; exec bash'
 ```
 
 If SSH disconnects during the build, reconnect with `tmux attach -t slc-update`. The log is `/data/slc-update.log`. A successful reboot ends the SSH/tmux session. The native rebuild is required for these new settings; rebooting an unrecompiled old registry is insufficient.

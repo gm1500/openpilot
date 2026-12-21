@@ -20,7 +20,7 @@ struct MapSpeedLimit @0x81c2f05a394cf4af {
   displayGpsMonoTimeDEPRECATED @5 :UInt64;
   displayIsAdvisoryDEPRECATED @6 :Bool;
   advisorySpeed @7 :Float32; # fresh matched recommendation in m/s; fallback when speedLimit is zero
-  distanceAhead @8 :Float32; # metres to a unique ramp-merge limit; zero on the current road
+  distanceAhead @8 :Float32; # legacy ramp projection in metres, reject nonzero distances in old logs
   positionEstimated @9 :Bool; # bounded wheel/steering projection, including a recent parked restart
   positionMonoTime @10 :UInt64; # observation time of the projected position; never rewrite gpsMonoTime
   zoneType @11 :ZoneType; # active restriction on the current matched road; old logs default to none
@@ -31,9 +31,9 @@ struct MapSpeedLimit @0x81c2f05a394cf4af {
   nextSpeedLimitValid @16 :Bool; # independent of current speed availability
   matchedWayId @17 :UInt64;
   nextSpeedLimitAdvisory @18 :Bool; # preview is a recommendation, not a posted legal limit
-  nextSpeedLimitMerge @19 :Bool; # unique unrestricted ramp -> aligned highway, model confirmed
+  nextSpeedLimitMerge @19 :Bool; # legacy merge flag, retained for older recordings
   noSpeedLimit @20 :Bool; # positively matched road without a limit or advisory, never a missing fix
-  limitStartMonoTime @21 :UInt64; # start of an uninterrupted run of connected ways with the same posted limit
+  limitStartMonoTime @21 :UInt64; # legacy connected-road timestamp, retained for older recordings
   enum ZoneType {
     none @0;
     construction @1;
@@ -49,10 +49,10 @@ struct MapCruiseState @0xaedffd8f31e7b55d {
   e2eFallbackDEPRECATED @4 :Bool;
   automaticE2eDEPRECATED @5 :Bool;
   setSpeed @6 :Float32; # applied cruise target in m/s
-  previewSpeed @7 :Float32; # valid upcoming posted/advisory speed, m/s, before control debounce
+  previewSpeed @7 :Float32; # advertised Advanced SLC speed before offset, m/s
   previewValid @8 :Bool;
   previewAdvisory @9 :Bool;
-  driverSpeedOverride @10 :Bool; # driver SET takes precedence over the current map target
+  driverSpeedOverride @10 :Bool; # SET, RESUME or manual adjustment differs from the last map target
   enum State {
     off @0;
     armed @1;
@@ -60,7 +60,7 @@ struct MapCruiseState @0xaedffd8f31e7b55d {
     paused @3;
     waiting @4;
     unsupported @5;
-    fallback @6; # matched road with no mapped speed, SET uses Initial Max Speed
+    fallback @6; # SET selected Initial Max Speed while no map speed was available
   }
 }
 

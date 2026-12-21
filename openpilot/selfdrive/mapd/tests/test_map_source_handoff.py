@@ -365,7 +365,7 @@ def test_no_speed_limit_requires_a_positive_unrestricted_match(tags, expected):
 
 @pytest.mark.parametrize('offline', [True, False])
 @pytest.mark.parametrize('next_speed', ['100', '110', None])
-def test_publisher_tracks_only_direct_equal_limit_continuations(offline, next_speed):
+def test_publisher_reports_matched_speed_across_junction_and_gps_gap(offline, next_speed):
   roads = (polyline(((0, -200), (0, 0)), '100', 1, ref='2', oneway='yes'),
            polyline(((0, 0), (0, 200)), next_speed, 2, ref='2', oneway='yes'))
   if offline:
@@ -376,25 +376,13 @@ def test_publisher_tracks_only_direct_equal_limit_continuations(offline, next_sp
   start = osm.GpsFix(*point(0, -15), 0., 3., 100., speed=30.)
   if not offline:
     service._cache = roads, start, 100.
-  service.update(start, 100.)
-  assert service.limit_start_ns == int(100e9)
+  assert service.update(start, 100.)[1] == pytest.approx(100 / 3.6)
+  assert service.speed_match.road.way_id == 1
   end = osm.GpsFix(*point(0, 15), 0., 3., 101., speed=30.)
-  service.update(end, 101.)
+  expected = pytest.approx(float(next_speed) / 3.6) if next_speed else None
+  assert service.update(end, 101.)[1] == expected
   assert service.speed_match.road.way_id == 2
-  assert service.limit_start_ns == {'100': int(100e9), '110': int(101e9), None: 0}[next_speed]
-  service.update(None, 101.1)
-  service.update(replace(end, timestamp=102.), 102.)
-  assert service.limit_start_ns == (int(102e9) if next_speed else 0)
-
-
-def test_shared_junction_turn_and_disconnected_road_break_continuity():
-  tracker = osm.RoadTracker()
-  before = polyline(((0, -100), (0, 0)), '100', 1)
-  turn = polyline(((0, 0), (100, 0)), '100', 2)
-  parallel = polyline(((5, 0), (5, 100)), '100', 3)
-  def match(road, x, y, bearing):
-    return osm.road_candidates((road,), osm.GpsFix(*point(x, y), bearing, 3., 100.))[0]
-  original = match(before, 0, -5, 0.)
-  assert not tracker.joined(original, match(turn, 5, 0, 90.))
-  assert not tracker.joined(original, match(parallel, 5, 5, 0.))
-  assert not tracker.joined(original, match(before, 0, -6, 180.))
+  assert service.update(None, 101.1) is None
+  assert service.update(replace(end, timestamp=102.), 102.)[1] == expected
+  assert service.speed_match.road.way_id == 2
+  assert service.no_speed_limit == (next_speed is None)

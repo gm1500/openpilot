@@ -89,16 +89,17 @@ class SpeedLimitButton(Widget):
       self._click_release_time = None
       self._pulse_since = None
       return
-    candidate = ui_state.speed_limit_preview
-    speed_limit = candidate if candidate is not None else ui_state.speed_limit
     state = ui_state.map_cruise_state if ui_state.map_cruise_enabled else 'off'
     if not ui_state.map_cruise_supported:
       state = 'unsupported'
-    elif state in ('active', 'armed', 'waiting') and speed_limit is not None and ui_state.sm['mapSpeedLimit'].positionEstimated:
+    # A local toggle can precede the controller's next preview update.
+    slc_enabled = state not in ('off', 'unsupported')
+    candidate = ui_state.speed_limit_preview if slc_enabled else None
+    speed_limit = candidate if candidate is not None else ui_state.speed_limit
+    if state in ('active', 'armed', 'waiting') and speed_limit is not None and ui_state.sm['mapSpeedLimit'].positionEstimated:
       state = 'estimated'
     advisory = ui_state.speed_limit_preview_advisory if candidate is not None else ui_state.speed_limit_is_advisory
-    pulsing = (ui_state.map_cruise_pulsing and ui_state.map_cruise_enabled and ui_state.map_cruise_supported and
-               speed_limit is not None)
+    pulsing = slc_enabled and ui_state.map_cruise_pulsing and speed_limit is not None
     now = rl.get_time()
     # Green feedback follows the controller's adjustment; there is no separate
     # warning countdown when a new posted preview appears.
@@ -108,7 +109,7 @@ class SpeedLimitButton(Widget):
       self._pulse_since = now
     self._pulse_limit = speed_limit
     elapsed = None if self._pulse_since is None else now - self._pulse_since
-    if speed_limit is None and ui_state.map_cruise_supported and ui_state.map_cruise_enabled and state != 'fallback':
+    if speed_limit is None and slc_enabled and state != 'fallback':
       state = 'waiting'
     draw_speed_limit(rect, speed_limit, self.set_speed, ui_state.is_metric, self.set_color, state, elapsed,
                      advisory=advisory,

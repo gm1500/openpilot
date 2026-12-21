@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from opendbc.car.structs import car
-from openpilot.selfdrive.car.cruise import VCruiseHelper, ButtonType, IMPERIAL_INCREMENT, RESUME_WINDOW
+from openpilot.selfdrive.car.cruise import VCruiseHelper, ButtonType, IMPERIAL_INCREMENT, ENGAGE_WINDOW
 from openpilot.selfdrive.car.map_cruise import read_map_speed, read_map_display, real_lead_present
 
 
@@ -130,7 +130,7 @@ class TestMapCruise(unittest.TestCase):
     self.assertTrue(self.helper.map_cruise.driver_speed_override)
 
   def test_delayed_resume_is_consumed_once_and_expires_on_cancel_set_or_timeout(self):
-    for edge, delay, expected in [(None, 3, 110), (ButtonType.cancel, 3, 80), (ButtonType.decelCruise, 3, 80), (None, RESUME_WINDOW + 1, 80)]:
+    for edge, delay, expected in [(None, 3, 110), (ButtonType.cancel, 3, 80), (ButtonType.decelCruise, 3, 80), (None, ENGAGE_WINDOW + 1, 80)]:
       with self.subTest(edge=edge, delay=delay):
         self.limit = 100
         self.engage(110)
@@ -321,6 +321,21 @@ class TestMapCruise(unittest.TestCase):
     self.tick()
     self.assertEqual(self.helper.v_cruise_kph, 135)
     self.assertEqual(self.helper.map_cruise.state(True), 'paused')
+
+  def test_holding_minus_with_gas_uses_steps_and_never_commits_short_set(self):
+    self.limit = 100
+    self.engage(90)
+    self.cs.gasPressed, self.cs.vEgo = True, 125 / 3.6
+    self.tick(ButtonType.decelCruise, True)
+    self.tick(ticks=51)
+    self.assertEqual(self.helper.v_cruise_kph, 95)
+    self.cs.vEgo = 127 / 3.6
+    self.tick(ticks=50)
+    self.tick(ButtonType.decelCruise, False)
+    self.assertEqual(self.helper.v_cruise_kph, 90)
+    self.cs.gasPressed = False
+    self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 89)
 
   def test_green_pulse_settles_and_does_not_restart_with_speed_drift(self):
     self.helper.initialize_v_cruise(self.cs, 130)

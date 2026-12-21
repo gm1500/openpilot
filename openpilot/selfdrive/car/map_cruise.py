@@ -7,6 +7,7 @@ from openpilot.selfdrive.car.slc_settings import SLCSettings
 
 MAP_MESSAGE_MAX_AGE = 0.8
 MAP_GPS_MAX_AGE = 3.0
+PREVIEW_HOLD_S = 0.5  # bridge a missed 5 Hz map update, including scheduling jitter
 
 
 @dataclass(frozen=True)
@@ -15,7 +16,7 @@ class MapPreview:
   distance: float
   way_id: int
   advisory: bool = False
-  merge: bool = False
+  published_at: float | None = None
 
 
 def map_speed_kph(speed_ms: float | None) -> float | None:
@@ -39,26 +40,15 @@ def read_map_preview(sm, now: float, replay: bool = False) -> MapPreview | None:
       not math.isfinite(msg.nextSpeedLimitDistance) or not 0 <= msg.nextSpeedLimitDistance <= 1000):
     return None
   return MapPreview(msg.nextSpeedLimit, msg.nextSpeedLimitDistance, msg.nextSpeedLimitWayId,
-                    msg.nextSpeedLimitAdvisory, msg.nextSpeedLimitMerge)
+                    msg.nextSpeedLimitAdvisory, sm.logMonoTime['mapSpeedLimit'] * 1e-9)
 
 
 def map_cruise_supported(CP) -> bool:
   return CP is not None and CP.openpilotLongitudinalControl and not (CP.pcmCruise or CP.notCar or CP.passive)
 
 
-@dataclass(frozen=True)
-class MapRoad:
-  way_id: int = 0
-  limit_start: int = 0
-  advisory: bool = False
-  no_limit: bool = False
-
-
-UNKNOWN_ROAD = MapRoad()
-
-
-def read_map_match(sm, now: float, replay: bool = False) -> tuple[float | None, float, MapRoad]:
-  """Reject stale publishers even if a receiver has only just seen their packet."""
+def read_map_match(sm, now: float, replay: bool = False) -> tuple[float | None, float, bool]:
+  """Return the speed, observation timestamp and whether the matched road is untagged."""
   msg = sm['mapSpeedLimit']
   stamp = (msg.positionMonoTime if msg.positionEstimated else msg.gpsMonoTime) * 1e-9
   # Only the fresh, matched advisory can replace an absent legal limit. Legacy
@@ -72,14 +62,13 @@ def read_map_match(sm, now: float, replay: bool = False) -> tuple[float | None, 
            (replay or 0 <= now - sm.recv_time['mapSpeedLimit'] <= MAP_MESSAGE_MAX_AGE) and
            now - stamp <= (MAP_MESSAGE_MAX_AGE if msg.positionEstimated else MAP_GPS_MAX_AGE) and msg.headingValid)
   if not valid:
-    return None, stamp, UNKNOWN_ROAD
-  way_id = getattr(msg, 'matchedWayId', 0)
+    return None, stamp, False
   if math.isfinite(speed) and 0 < speed <= 300 / 3.6:
-    return speed, stamp, MapRoad(way_id, getattr(msg, 'limitStartMonoTime', 0), msg.speedLimit == 0.)
+    return speed, stamp, False
   # Distinguish a fresh untagged road from an unresolved or stale match.
-  no_limit = (way_id > 0 and msg.speedLimit == speed == 0. and not msg.positionEstimated and
+  no_limit = (getattr(msg, 'matchedWayId', 0) > 0 and msg.speedLimit == speed == 0. and not msg.positionEstimated and
               getattr(msg, 'noSpeedLimit', False) and not msg.nextSpeedLimitValid)
-  return None, stamp, MapRoad(way_id, no_limit=no_limit)
+  return None, stamp, no_limit
 
 
 def read_map_speed(sm, now: float, replay: bool = False) -> tuple[float | None, float]:
@@ -104,7 +93,7 @@ def real_lead_present(sm, started_frame: int, now: float) -> bool:
 
 
 @dataclass(frozen=True)
-class _SpeedZone:
+class SpeedZone:
   # The same advertised speed can come from a preview, a sign or an advisory.
   # Compare raw speeds too, since the offset can clip distinct targets to 145.
   advertised_kph: float
@@ -119,9 +108,10 @@ class MapCruise:
   def __init__(self, CP):
     self.supported = map_cruise_supported(CP)
     self.enabled = False
-    self._zone: _SpeedZone | None = None
-    self.preview_speed_ms: float | None = None
-    self.preview_advisory = False
+    self.zone: SpeedZone | None = None
+    self._preview: MapPreview | None = None
+    self._preview_posted_kph: float | None = None
+    self._preview_time = 0.
     self.adjusting_kph: float | None = None
     self._settled_since: float | None = None
     self.reset()
@@ -130,15 +120,23 @@ class MapCruise:
 
   @property
   def target_kph(self) -> float | None:
-    return self._zone.target_kph if self._zone is not None else None
+    return self.zone.target_kph if self.zone is not None else None
+
+  @property
+  def preview_speed_ms(self) -> float | None:
+    return self._preview.speed if self.zone is not None and self._preview is not None else None
+
+  @property
+  def preview_advisory(self) -> bool:
+    return self.zone is not None and self._preview is not None and self._preview.advisory
 
   def update(self, enabled: bool, speed_ms: float | None, gps_time: float, now: float,
-             settings: SLCSettings, metric: bool, preview: MapPreview | None, v_ego: float, road: MapRoad = UNKNOWN_ROAD):
+             settings: SLCSettings, metric: bool, preview: MapPreview | None, v_ego: float, no_limit: bool = False):
     self.enabled = enabled and self.supported
     self._now = now
-    self._zone = None
-    self.preview_speed_ms = None
-    self.preview_advisory = False
+    self.zone = None
+    if not self.enabled or not settings.advance or not 0 <= now - self._preview_time <= PREVIEW_HOLD_S:
+      self._preview = None
     if not self.enabled or not (0 < gps_time <= now and now - gps_time <= MAP_GPS_MAX_AGE and gps_time >= self._last_fix):
       return
 
@@ -149,20 +147,31 @@ class MapCruise:
     if reference is None and self._last_zone is not None:
       reference = self._last_zone.reference_kph
     advertised = posted
-    if settings.advance and preview is not None and preview.way_id > 0 and 0 <= preview.distance <= 1000 and 2 <= v_ego <= 75:
-      candidate = map_speed_kph(preview.speed)
-      if candidate is not None and (reference is None or candidate < reference):
-        advertised = candidate
-        self.preview_speed_ms = preview.speed
-        self.preview_advisory = preview.advisory
-    if advertised is not None or road.no_limit:
+    candidate = map_speed_kph(preview.speed) if preview is not None else None
+    if (settings.advance and preview is not None and preview.way_id > 0 and 0 <= preview.distance <= 1000 and
+        2 <= v_ego <= 75 and candidate is not None and (reference is None or candidate < reference)):
+      advertised = candidate
+      self._preview = preview
+      self._preview_posted_kph = posted
+      # Use the original 5 Hz publication time. Re-reading the same packet
+      # in the 100 Hz control loop must never refresh the hold.
+      self._preview_time = preview.published_at if preview.published_at is not None else now
+    elif posted is not None and self._preview is not None:
+      # A brief loss of the preview over the same speed is not a new sign.
+      # A full gap hides the sign and leaves only the bounded history here.
+      held = map_speed_kph(self._preview.speed)
+      if posted == self._preview_posted_kph and (preview is None or candidate == held):
+        advertised = held
+      else:
+        self._preview = None
+    if advertised is not None or no_limit:
       self._last_fix = gps_time
     if advertised is not None:
-      self._zone = _SpeedZone(advertised, settings.target(advertised, metric), reference)
+      self.zone = SpeedZone(advertised, settings.target(advertised, metric), reference)
 
   def reset(self):
     self.adjusting_kph = self._settled_since = None
-    self._last_zone: _SpeedZone | None = None
+    self._last_zone: SpeedZone | None = None
     self._override = self._above_limit = False
     self._menu_selection: float | None = None
 
@@ -171,11 +180,11 @@ class MapCruise:
     self._override = bool(target is not None and selected != target)
     self._above_limit = bool(target is not None and selected > target)
 
-  def select(self, speed_kph: float, fallback_kph: float, resume_kph: float | None = None) -> float:
-    """Use the advertised target on SET, including a preview on an untagged road."""
-    target = self.target_kph
-    if self._zone is not None:
-      self._last_zone = self._zone
+  def select(self, speed_kph: float, fallback_kph: float, zone: SpeedZone | None, resume_kph: float | None = None) -> float:
+    """Bind the selection to the advertised speed at the button event."""
+    target = zone.target_kph if zone is not None else None
+    if zone is not None:
+      self._last_zone = zone
     if resume_kph is not None:
       selected = resume_kph
     else:
@@ -184,15 +193,19 @@ class MapCruise:
     self._record_selection(selected)
     return selected
 
+  @property
+  def zone_changed(self) -> bool:
+    return self.zone is not None and self.zone != self._last_zone
+
   def limit(self, set_kph: float, CS, *, adjusted: bool = False, held: bool = False) -> float:
     if not self.enabled:
       self.reset()
       return set_kph
     target = self.target_kph
-    changed = self._zone is not None and self._zone != self._last_zone
-    if self._zone is not None:
+    changed = self.zone_changed
+    if self.zone is not None:
       # Entry updates the road reference even when the sign stays the same.
-      self._last_zone = self._zone
+      self._last_zone = self.zone
     if changed:
       # A new advertised limit wins over a simultaneous +/- adjustment.
       self._override = self._above_limit = False

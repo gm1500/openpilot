@@ -185,3 +185,55 @@ def test_preview_reader_rejects_unusable_inputs(issue):
   sm.logMonoTime = {'mapSpeedLimit': int(100e9)}
   sm.recv_time = {'mapSpeedLimit': 100.}
   assert read_map_preview(sm, 100.) is None
+
+
+@pytest.mark.parametrize('interruption', ['preview', 'full-gap', 'low-speed'])
+def test_preview_does_not_revert_to_old_sign_during_brief_interruption(interruption):
+  d = Drive()
+  d.approach(70.)
+  d.cs.vEgo = 90 / 3.6
+  d.helper.initialize_v_cruise(d.cs, 120)
+  preview = d.preview
+  if interruption == 'full-gap':
+    d.speed = d.preview = None
+    d.tick(20)
+    assert d.helper.map_cruise.preview_speed_ms is None
+    assert d.helper.map_cruise.target_kph is None
+    assert d.target == 90
+  d.speed = 100.
+  if interruption == 'low-speed':
+    d.cs.vEgo = 1.9
+  else:
+    d.preview = None
+  d.tick(20)
+  assert d.target == 90
+  assert d.helper.map_cruise.preview_speed_ms == pytest.approx(70 / 3.6)
+  d.cs.vEgo, d.preview = 90 / 3.6, preview
+  d.tick()
+  d.speed, d.preview = 70., None
+  d.tick()
+  assert d.target == 90
+  assert d.helper.map_cruise.preview_speed_ms is None
+
+
+@pytest.mark.parametrize('reason,expected', [('expired', 100), ('disabled', 100), ('different road speed', 60),
+                                              ('new preview', 50), ('SLC off', 70)])
+def test_preview_hold_expires_and_never_masks_a_different_limit(reason, expected):
+  d = Drive()
+  d.approach()
+  d.preview = None
+  d.tick(20)
+  assert d.target == 70
+  if reason == 'expired':
+    d.tick(40)
+  elif reason == 'disabled':
+    d.settings = replace(d.settings, advance=False)
+  elif reason == 'different road speed':
+    d.speed = 60.
+  elif reason == 'new preview':
+    d.preview = MapPreview(50 / 3.6, 30., 3)
+  else:
+    d.map_enabled = False
+  d.tick()
+  assert d.target == expected
+  assert (d.helper.map_cruise.preview_speed_ms is not None) == (reason == 'new preview')

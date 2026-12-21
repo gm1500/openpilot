@@ -188,12 +188,12 @@ class Car:
       self.can_log_mono_time = messaging.log_from_bytes(can_strs[0]).logMonoTime
 
     now = self.can_log_mono_time * 1e-9 if REPLAY else time.monotonic()
-    map_speed, gps_time, map_road = read_map_match(self.sm, now, replay=REPLAY)
+    map_speed, gps_time, map_no_limit = read_map_match(self.sm, now, replay=REPLAY)
     # Logs predating SLC retain the original manual button behavior.
     map_enabled = self.map_cruise_enabled and (not REPLAY or self.sm.seen['mapSpeedLimit'])
     self.v_cruise_helper.update_v_cruise(CS, self.sm['carControl'].enabled, self.is_metric,
                                       map_enabled=map_enabled, map_speed=map_speed, map_gps_time=gps_time, now=now,
-                                      map_road=map_road, initial_speed=self.initial_cruise_speed,
+                                      map_no_limit=map_no_limit, initial_speed=self.initial_cruise_speed,
                                       slc_settings=self.slc_settings, map_preview=read_map_preview(self.sm, now, replay=REPLAY))
     if self.sm['carControl'].enabled and not self.CC_prev.enabled:
       # Use CarState w/ buttons from the step selfdrived enables on
