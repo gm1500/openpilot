@@ -11,7 +11,7 @@ from openpilot.common.realtime import drop_realtime
 from openpilot.common.swaglog import cloudlog
 from openpilot.selfdrive.ui.lib.prime_state import PrimeState
 from openpilot.selfdrive.ui.lib.notifications import Notifications
-from openpilot.selfdrive.car.map_cruise import map_cruise_supported, read_map_display, real_lead_present, MAP_MESSAGE_MAX_AGE
+from openpilot.selfdrive.car.map_cruise import map_cruise_supported, map_speed_kph, read_map_display, real_lead_present, MAP_MESSAGE_MAX_AGE
 from openpilot.selfdrive.car.slc_settings import SLCSettings
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.common.hardware import HARDWARE, PC
@@ -197,17 +197,17 @@ class UIState:
         0 <= now - self.sm.recv_time['mapCruiseState'] <= MAP_MESSAGE_MAX_AGE):
       map_state = self.sm['mapCruiseState']
       self.map_cruise_state = str(map_state.state)
-      if map_state.previewValid and 8 <= map_state.previewSpeed * 3.6 <= 145:
+      preview_kph = map_speed_kph(map_state.previewSpeed) if map_state.previewValid else None
+      if preview_kph is not None:
         self.speed_limit_preview = map_state.previewSpeed
         self.speed_limit_preview_advisory = map_state.previewAdvisory
-      adjusting_kph = round(self.sm['mapCruiseState'].adjustingSpeed * 3.6, 3)
+      adjusting_kph = round(map_state.adjustingSpeed * 3.6, 3)
       cs = self.sm['carState']
-      displayed_speed = self.speed_limit_preview if self.speed_limit_preview is not None else self.speed_limit
-      displayed_target = self.slc_settings.target(displayed_speed * 3.6, self.is_metric) if displayed_speed is not None else None
+      displayed_kph = preview_kph if preview_kph is not None else map_speed_kph(self.speed_limit)
+      displayed_target = self.slc_settings.target(displayed_kph, self.is_metric) if displayed_kph is not None else None
       # Completion/cancellation is latched in card, not inferred from speed
       # mismatch, so a later speed drift cannot restart a finished pulse.
       self.map_cruise_pulsing = (self.map_cruise_enabled and self.map_cruise_supported and self.engaged and
-                                 displayed_speed is not None and
                                  cs.cruiseState.available and not (cs.standstill or cs.gasPressed or cs.brakePressed) and
                                  8 <= adjusting_kph <= 145 and 8 <= cs.vCruise <= 145 and
                                  displayed_target is not None and abs(displayed_target - adjusting_kph) < .01 and

@@ -89,13 +89,13 @@ class SpeedLimitButton(Widget):
       self._click_release_time = None
       self._pulse_since = None
       return
+    candidate = ui_state.speed_limit_preview
+    speed_limit = candidate if candidate is not None else ui_state.speed_limit
     state = ui_state.map_cruise_state if ui_state.map_cruise_enabled else 'off'
     if not ui_state.map_cruise_supported:
       state = 'unsupported'
-    elif state in ('active', 'armed', 'waiting') and ui_state.speed_limit is not None and ui_state.sm['mapSpeedLimit'].positionEstimated:
+    elif state in ('active', 'armed', 'waiting') and speed_limit is not None and ui_state.sm['mapSpeedLimit'].positionEstimated:
       state = 'estimated'
-    candidate = ui_state.speed_limit_preview
-    speed_limit = candidate if candidate is not None else ui_state.speed_limit
     advisory = ui_state.speed_limit_preview_advisory if candidate is not None else ui_state.speed_limit_is_advisory
     pulsing = (ui_state.map_cruise_pulsing and ui_state.map_cruise_enabled and ui_state.map_cruise_supported and
                speed_limit is not None)

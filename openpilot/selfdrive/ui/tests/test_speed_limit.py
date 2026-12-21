@@ -108,3 +108,23 @@ def test_missing_limit_keeps_actual_set_separate_from_the_sign(monkeypatch, stat
   monkeypatch.setattr(ui.rl, 'draw_text_ex', lambda font, value, *args: texts.append(value))
   ui.draw_speed_limit(rl.Rectangle(0, 0, 180, 204), None, 105, True, rl.WHITE, state=state)
   assert texts == ['MAXIMUM', '–', 'km/h', '105', label]
+
+
+@pytest.mark.parametrize('state,expected', [('paused', 'paused'), ('active', 'estimated')])
+def test_advertised_limit_and_set_stay_visible_through_entry(monkeypatch, state, expected):
+  data = NS(map_cruise_state=state, map_cruise_enabled=True, map_cruise_supported=True, map_cruise_pulsing=False,
+            speed_limit=None, speed_limit_is_advisory=False, speed_limit_preview=70/3.6, speed_limit_preview_advisory=True,
+            is_metric=True, sm={'mapSpeedLimit': NS(positionEstimated=True, zoneType='none')})
+  monkeypatch.setattr(ui, 'ui_state', data)
+  draw = Mock()
+  monkeypatch.setattr(ui, 'draw_speed_limit', draw)
+  monkeypatch.setattr(ui.rl, 'get_time', lambda: 100.)
+  button = ui.SpeedLimitButton()
+  button.set_speed = 90 if state == 'paused' else 70
+  for entering in (False, True):
+    if entering:
+      data.speed_limit, data.speed_limit_preview = data.speed_limit_preview, None
+    button._render(rl.Rectangle(0, 0, 180, 204))
+    assert draw.call_args.args[1:3] == (70/3.6, button.set_speed)
+    assert draw.call_args.args[5:7] == (expected, None)
+    assert draw.call_args.kwargs['advisory'] is not entering

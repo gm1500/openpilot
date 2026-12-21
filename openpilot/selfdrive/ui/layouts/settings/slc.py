@@ -58,8 +58,8 @@ class SLCLayout(Widget):
       initial_state=self.params.get('MapCruiseEnabled', return_default=True),
       callback=lambda value: self.params.put_bool('MapCruiseEnabled', value, block=True))
     self.advance = toggle_item('Advanced speed limit changes',
-      'Slow early for lower limits or ramp advisories. SET keeps your speed if it exceeds the preview. ' +
-      'RESUME recalls your saved speed even with a preview showing.',
+      'Slow early for lower limits or ramp advisories. SET uses the preview as the map speed. ' +
+      'Entering the same limit keeps your selected speed.',
       initial_state=self.params.get('SlcAdvancedSpeedLimit', return_default=True),
       callback=lambda value: self.params.put_bool('SlcAdvancedSpeedLimit', value, block=True))
     self.region_buttons = MultipleButtonAction(['North America', 'Country'], button_width=310, callback=self.select_region)

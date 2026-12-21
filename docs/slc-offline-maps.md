@@ -2,18 +2,21 @@
 
 ## How SET and the map work together
 
-With SLC on, SET and RESUME choose the initial cruise speed. The map target is the current posted limit plus your configured offset. A fresh advisory supplies the target when there is no posted limit. The maximum cruise setting remains 145 km/h.
+With SLC on, SET and RESUME choose the initial cruise speed. The map target is the speed shown on the SLC sign plus your configured offset. The sign can show a posted limit, a matched advisory when no posted limit is available, or a qualified Advanced SLC preview. The maximum cruise setting remains 145 km/h.
 
 - **SET** chooses the higher of your speed at the button event and the map target. When no usable map speed is available, SET compares your speed with **Initial Max Speed** instead. The menu speed has no offset. Speed drift after engagement does not change the setting.
 - **RESUME** recalls the last displayed cruise setting, even if your speed, the current map target, the preview or the menu speed differs. A previous setting is required.
-- **Advanced speed limit changes** apply an existing lower preview to the map target or menu speed before SET compares it with your actual speed. With a 70 km/h preview and zero offset, pressing SET while driving at 60 km/h selects 70 km/h. At 90 km/h it keeps 90 km/h. If you saved 110 km/h, RESUME restores 110 km/h in either case. A new lower preview or entry into the lower limit still applies after engagement.
-- **While engaged**, a new map target replaces the selected speed. If you started without a map speed, the first valid limit applies. If the map drops out later, cruise keeps your setting through the gap. It compares the returning limit with the last known limit, even across different road segments.
+- **Advanced speed limit changes** treat a displayed preview as the advertised speed. SET uses this speed even when the current road has no speed tag. Initial Max Speed applies only when SLC has no usable speed. If the same number becomes the current limit, your selection carries through entry.
+- **While engaged**, a different advertised limit replaces the selected speed. If you started without a map speed, the first valid limit applies. A later gap holds your setting until a different limit appears. This applies to SET, RESUME and manual adjustments above or below the target.
 - **Manual adjustments** start from the displayed setting. Tap + or − for one display unit or hold for five-unit steps. With the accelerator down, a short SET/− makes a fresh selection. Turning SLC off leaves the displayed setting in place and clears map overrides.
 - **On screen**, the sign shows the map speed before the offset and the number underneath shows the applied cruise speed. **MAP HOLD** indicates a higher override. **MENU MAX** indicates that SET used the menu speed. **MAP WAIT** indicates a gap without a usable speed. Tap the sign to toggle SLC.
 
-| Example with zero offset and no preview | Cruise setting |
+| Example with zero offset | Cruise setting |
 | --- | --- |
-| SET at 112 on a mapped 100 road | 112 km/h |
+| SET at 90 with 70 already showing ahead | 90 km/h through entry into the 70 zone |
+| RESUME with 110 saved and 70 already showing ahead | 110 km/h through entry into the 70 zone |
+| SET at 70 with 100 showing ahead, no current limit and a menu speed of 80 | 100 km/h |
+| A new 60 preview appears after entry | 60 km/h |
 | SET at 95 with no map speed and a menu speed of 120 | 120 km/h |
 | RESUME with 90 saved on a mapped 100 road | 90 km/h |
 | Set to 110 on a 100 road, then a gap followed by 100 | 110 km/h throughout |
@@ -35,7 +38,7 @@ The native planner still handles braking, following traffic and curve speed. Act
 
 ### Advanced speed limit changes
 
-The map service checks direction and connected road geometry. At a fork it can use a fresh model path to identify the more likely branch. This read-only comparison supplies no steering commands. It searches up to 300 m on ordinary roads and up to 1 km on untagged or advisory-only ramps. A qualifying lower preview can reduce the target as soon as it is available. A higher preview never raises the current setting. Even with Advanced disabled, a predicted limit ahead on a ramp cannot release a lower cap. Map predictions can be wrong, particularly around exits and construction.
+The map service checks direction and connected road geometry. At a fork it can use a fresh model path to identify the more likely branch. This read-only comparison supplies no steering commands. It searches up to 300 m on ordinary roads and up to 1 km on untagged or advisory-only ramps. A new lower preview can reduce cruise immediately. A higher upcoming limit waits for entry when a current limit is known. On an untagged road, a displayed preview can raise cruise on explicit SET. It cannot raise cruise automatically before entry. Even with Advanced disabled, a predicted limit ahead on a ramp cannot release a lower cap. Map predictions can be wrong, particularly around exits and construction.
 
 ## Persistent downloads
 

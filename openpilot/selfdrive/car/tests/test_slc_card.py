@@ -95,17 +95,17 @@ def test_set_compares_speed_with_existing_preview_then_obeys_new_reduction(card_
   assert applied == 65 and state.state == 'active' and not state.driverSpeedOverride
 
 
-@pytest.mark.parametrize('menu,speed,expected', [(120, 60, 70), (120, 90, 90), (60, 55, 60), (60, 90, 90)])
-def test_set_with_preview_only_uses_lower_of_menu_and_preview_before_speed_comparison(card_replay, menu, speed, expected):
+@pytest.mark.parametrize('menu,speed,preview,expected', [(120, 60, 70, 70), (120, 90, 70, 90), (80, 70, 100, 100), (60, 90, 70, 90)])
+def test_set_uses_preview_as_map_speed_without_a_current_match(card_replay, menu, speed, preview, expected):
   service, cs, msg, step = card_replay
   service.slc_settings = SLCSettings(advance=True)
   service.initial_cruise_speed = menu
-  msg.speedLimit = 0.
+  msg.speedLimit, msg.nextSpeedLimit = 0., preview / 3.6
   cs.vEgo = speed / 3.6
   assert step(100.)[1] == expected
   assert step(100.1)[1] == expected
-  msg.speedLimit, msg.nextSpeedLimitValid = 70 / 3.6, False
-  assert step(100.2)[1] == 70
+  msg.speedLimit, msg.nextSpeedLimitValid = preview / 3.6, False
+  assert step(100.2)[1] == expected
 
 
 def test_held_increase_during_map_loss_survives_recovery_and_serializes(card_replay):
@@ -229,14 +229,75 @@ def test_fresh_limit_after_advisory_engagement_replaces_set(card_replay):
   assert applied == 100 and not state.driverSpeedOverride
 
 
-def test_override_of_lower_preview_expires_on_entry(card_replay):
+@pytest.mark.parametrize('gap', [False, True])
+@pytest.mark.parametrize('advisory', [False, True])
+def test_set_above_preview_survives_entry_and_only_changes_on_new_limit(card_replay, gap, advisory):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings(advance=True)
+  cs.vEgo = 90 / 3.6
+  cs.buttonEvents = [car.CarState.ButtonEvent(type='decelCruise', pressed=False)]
+  msg.speedLimit, msg.nextSpeedLimitAdvisory = 100 / 3.6, advisory
+  state, applied = step(100.)
+  assert applied == 90 and state.previewValid and state.state == 'paused'
+  assert state.targetSpeed * 3.6 == pytest.approx(70)
+  cs.buttonEvents, cs.vEgo = [], 85 / 3.6
+
+  # The underlying road changes while the same 70 is still advertised.
+  msg.matchedWayId, msg.speedLimit = 11, 90 / 3.6
+  assert step(100.1)[1] == 90
+  if gap:
+    service.sm.valid['mapSpeedLimit'] = False
+    state, applied = step(100.2)
+    assert applied == 90 and state.state == 'waiting'
+    service.sm.valid['mapSpeedLimit'] = True
+  msg.nextSpeedLimitValid, msg.matchedWayId = False, 12
+  msg.speedLimit, msg.advisorySpeed = (0., 70 / 3.6) if advisory else (70 / 3.6, 0.)
+  state, applied = step(100.3)
+  assert applied == 90 and state.driverSpeedOverride and state.state == 'paused'
+  assert not state.previewValid and state.adjustingSpeed == 0.
+  assert state.targetSpeed * 3.6 == pytest.approx(70)
+  msg.speedLimit, msg.advisorySpeed = 70 / 3.6, 0.
+  assert step(100.4)[1] == 90
+
+  # Use the entered 70 for preview eligibility across the next untagged ramp.
+  msg.speedLimit, msg.nextSpeedLimitValid, msg.nextSpeedLimit = 0., True, 80 / 3.6
+  state, applied = step(100.5)
+  assert applied == 90 and not state.previewValid
+  msg.nextSpeedLimitValid, msg.speedLimit = False, 70 / 3.6
+  assert step(100.6)[1] == 90
+  msg.speedLimit = 60 / 3.6
+  state, applied = step(100.7)
+  assert applied == 60 and not state.driverSpeedOverride
+
+
+@pytest.mark.parametrize('button,expected', [('accelCruise', 76), ('decelCruise', 74)])
+@pytest.mark.parametrize('release_on_entry', [False, True])
+def test_adjustment_to_offset_preview_carries_into_same_limit(card_replay, button, expected, release_on_entry):
   _, cs, msg, step = card_replay
   cs.vEgo = 65 / 3.6
   assert step(100.)[1] == 75
-  assert tap(cs, step, 'accelCruise', 100.)[1] == 76
+  cs.buttonEvents = [car.CarState.ButtonEvent(type=button, pressed=True)]
+  step(100.01)
+  cs.buttonEvents = [car.CarState.ButtonEvent(type=button, pressed=False)]
+  if not release_on_entry:
+    assert step(100.02)[1] == expected
+    cs.buttonEvents = []
   msg.nextSpeedLimitValid, msg.speedLimit = False, msg.nextSpeedLimit
+  state, applied = step(100.03)
+  assert applied == expected and state.driverSpeedOverride and not state.previewValid
+  assert state.targetSpeed * 3.6 == pytest.approx(75)
+  cs.buttonEvents = []
+  assert step(100.04)[1] == expected
+
+
+def test_different_lower_preview_at_entry_replaces_previous_override(card_replay):
+  _, cs, msg, step = card_replay
+  cs.vEgo = 90 / 3.6
+  assert step(100.)[1] == 90
+  msg.speedLimit, msg.nextSpeedLimit = 70 / 3.6, 50 / 3.6
   state, applied = step(100.1)
-  assert applied == 75 and not state.driverSpeedOverride
+  assert applied == 55 and state.previewValid and not state.driverSpeedOverride
+  assert state.adjustingSpeed * 3.6 == pytest.approx(55)
 
 
 def test_clipped_offset_does_not_hide_a_new_posted_limit(card_replay):
@@ -312,6 +373,10 @@ def test_gm_resume_uses_last_request_through_press_and_release(card_replay, save
   assert step(100.2)[1] == saved
   cs.buttonEvents = []
   assert step(100.3)[1] == saved
+  if preview is not None:
+    msg.nextSpeedLimitValid, msg.speedLimit = False, preview / 3.6
+    state, applied = step(100.35)
+    assert applied == saved and state.driverSpeedOverride and not state.previewValid
   msg.speedLimit, msg.nextSpeedLimitValid = 80 / 3.6, False
   assert step(100.4)[1] == 80
 
@@ -325,6 +390,26 @@ def test_gas_set_can_capture_speed_above_a_preview_in_a_gap(card_replay):
   msg.speedLimit, msg.nextSpeedLimitValid, msg.nextSpeedLimit = 0., True, 80 / 3.6
   cs.vEgo, cs.gasPressed = 70 / 3.6, True
   assert step(100.1)[1] == 80
-  assert tap(cs, step, 'decelCruise', 100.2)[1] == 70
+  assert tap(cs, step, 'decelCruise', 100.2)[1] == 80
   cs.vEgo = 100 / 3.6
   assert tap(cs, step, 'decelCruise', 100.3)[1] == 100
+  cs.gasPressed = False
+  msg.nextSpeedLimitValid, msg.speedLimit = False, 80 / 3.6
+  assert step(100.4)[1] == 100
+
+
+def test_preview_above_menu_requires_explicit_set_before_entry(card_replay):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings(advance=True)
+  service.initial_cruise_speed = 80
+  cs.vEgo = 70 / 3.6
+  msg.speedLimit, msg.nextSpeedLimitValid = 0., False
+  assert step(100.)[1] == 80
+  msg.nextSpeedLimitValid, msg.nextSpeedLimit = True, 100 / 3.6
+  state, applied = step(100.1)
+  assert applied == 80 and state.previewValid and state.targetSpeed * 3.6 == pytest.approx(100)
+  cs.gasPressed = True
+  assert tap(cs, step, 'decelCruise', 100.2)[1] == 100
+  cs.gasPressed = False
+  msg.speedLimit, msg.nextSpeedLimitValid = 100 / 3.6, False
+  assert step(100.3)[1] == 100

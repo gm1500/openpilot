@@ -160,6 +160,10 @@ def run_startup_smoke():
     ui_state.CP = msgs['carParams'].carParams.as_reader()
     map_state = msgs['mapCruiseState'].mapCruiseState
     map_state.previewValid = True
+    # Both sources use Float32. The encoded upper bound can be slightly above 145.
+    map_state.previewSpeed = 145 / 3.6
+    ui_state.update()
+    assert ui_state.speed_limit_preview is not None and round(ui_state.speed_limit_preview * 3.6, 3) == 145
     map_state.previewSpeed = 60 / 3.6
     map_state.adjustingSpeed = 100 / 3.6
     ui_state.update()
