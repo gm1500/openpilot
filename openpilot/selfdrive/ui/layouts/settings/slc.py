@@ -53,8 +53,8 @@ class SLCLayout(Widget):
     self.status = {}
     self.last_refresh = 0.
     self.enable = toggle_item('Speed Limit Control',
-      'New limits replace SET. A higher override carries across connected sections with the same limit. ' +
-      'Without a mapped limit or advisory, SET can rise to Initial Max Speed. Tap the sign to switch SLC on or off.',
+      'SET uses the higher of your speed and the map target. RESUME recalls your last setting. ' +
+      'Cruise holds through map gaps and changes when the limit changes. Tap the sign to switch SLC on or off.',
       initial_state=self.params.get('MapCruiseEnabled', return_default=True),
       callback=lambda value: self.params.put_bool('MapCruiseEnabled', value, block=True))
     self.advance = toggle_item('Advanced speed limit changes',

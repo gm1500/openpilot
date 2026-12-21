@@ -2,14 +2,22 @@
 
 ## How SET and the map work together
 
-With SLC on, the current map limit plus your offset sets cruise. **Initial Max Speed** supplies the fallback for a matched road with no speed information. For example, if you set the menu to 110 km/h and the map changes from 100 to 120, SET follows to 120 with zero offset. The hard maximum remains 145 km/h.
+With SLC on, SET and RESUME choose the initial cruise speed. The map target is the current posted limit plus your configured offset. A fresh advisory supplies the target when there is no posted limit. The maximum cruise setting remains 145 km/h.
 
-- **SET and RES** use a current limit when one is available. Engaging at 77 on a 50 advisory selects 50. When a posted 100 becomes available, SET changes to 100. Cruise never sets itself from speed drift.
-- **Manual adjustment** starts at the displayed SET. Tap for one display unit or hold for five-unit steps. An adjustment lasts for the current section. Only a higher override can carry to a directly connected, aligned section with the same posted limit. A lower override ends at the next section. An interrupted match, a new speed, or entering a previewed section restores automatic selection. Gas plus SET/− can still capture speed while engaged.
-- **No mapped limit** uses Initial Max Speed without the offset. This can raise SET on untagged roads. A missing map tag does not establish the legal speed. Check posted signs and adjust SET as needed. A fresh matched advisory still takes priority when there is no legal limit.
-- **Lost or uncertain data** holds the visible SET during a dropout, stale fix or unresolved restriction. RES cannot raise SET on this evidence. A new SET engagement starts at the menu value while waiting for a match. A fresh limit replaces any adjustment made during the gap.
-- **Switching SLC off** leaves the displayed SET in place and clears overrides. With SLC off, normal SET and RES behavior applies.
-- **On screen** the sign shows the limit before the offset. The number underneath shows the applied SET. Tap the sign to toggle SLC. **MENU MAX** means the menu value is supplying SET. **MAP WAIT** means the controller is waiting for usable map data. Neither displays the menu speed as a posted sign. The green pulse ends when speed settles or the driver intervenes.
+- **SET** chooses the higher of your speed at the button event and the map target. When no usable map speed is available, SET compares your speed with **Initial Max Speed** instead. The menu speed has no offset. Speed drift after engagement does not change the setting.
+- **RESUME** recalls the last displayed cruise setting, even if your speed, the current map target or the menu speed differs. A previous setting is required.
+- **Advanced speed limit changes** can lower either choice immediately when a lower limit is already previewed. A preview cannot raise the selected speed.
+- **While engaged**, a new map target replaces the selected speed. If you started without a map speed, the first valid limit applies. If the map drops out later, cruise keeps your setting through the gap. It compares the returning limit with the last known limit, even across different road segments.
+- **Manual adjustments** start from the displayed setting. Tap + or − for one display unit or hold for five-unit steps. With the accelerator down, a short SET/− makes a fresh selection. Turning SLC off leaves the displayed setting in place and clears map overrides.
+- **On screen**, the sign shows the map speed before the offset and the number underneath shows the applied cruise speed. **MAP HOLD** indicates a higher override. **MENU MAX** indicates that SET used the menu speed. **MAP WAIT** indicates a gap without a usable speed. Tap the sign to toggle SLC.
+
+| Example with zero offset and no preview | Cruise setting |
+| --- | --- |
+| SET at 112 on a mapped 100 road | 112 km/h |
+| SET at 95 with no map speed and a menu speed of 120 | 120 km/h |
+| RESUME with 90 saved on a mapped 100 road | 90 km/h |
+| Set to 110 on a 100 road, then a gap followed by 100 | 110 km/h throughout |
+| Same gap followed by 80 | 110 km/h in the gap, then 80 km/h |
 
 The native planner still handles braking, following traffic and curve speed. Actual road speed can overshoot during a change or on a hill.
 

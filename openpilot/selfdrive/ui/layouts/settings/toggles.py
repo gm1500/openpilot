@@ -96,8 +96,8 @@ class TogglesLayout(Widget):
     self._toggles: dict[str, ListItem] = {}
     self._initial_cruise_speed = ListItem(
       title=lambda: tr("Initial Max Speed"),
-      description=lambda: tr("With SLC on, this sets cruise when a matched road has no limit or advisory. A new limit can set cruise higher. " +
-                             "With SLC off, SET uses this speed or your current speed, whichever is higher. Resume recalls the last setting."),
+      description=lambda: tr("When SLC is off or no map speed is available, SET uses the higher of this speed and your current speed. " +
+                             "RESUME recalls the last setting. Map gaps while engaged keep your selected speed."),
       action_item=InitialCruiseSpeedControl(),
       icon="speed_limit.png",
     )

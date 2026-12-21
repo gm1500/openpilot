@@ -3,7 +3,7 @@ import unittest
 from types import SimpleNamespace
 
 from opendbc.car.structs import car
-from openpilot.selfdrive.car.cruise import VCruiseHelper, ButtonType, IMPERIAL_INCREMENT
+from openpilot.selfdrive.car.cruise import VCruiseHelper, ButtonType, IMPERIAL_INCREMENT, RESUME_WINDOW
 from openpilot.selfdrive.car.map_cruise import read_map_speed, read_map_display, real_lead_present
 
 
@@ -82,9 +82,9 @@ class TestMapCruise(unittest.TestCase):
     self.enabled = True
     self.tick(ticks=5)
 
-  def test_set_prefers_slc_then_the_menu_speed_over_measured_speed(self):
-    for limit, speed, expected in [(100, 130, 100), (100, 110, 100), (100, 90, 100), (130, 125, 130),
-                                   (130, 80, 130), (None, 130, 120), (None, 85, 120), (110, 160, 110)]:
+  def test_set_uses_higher_of_measured_speed_and_map_or_menu(self):
+    for limit, speed, expected in [(100, 130, 130), (100, 111.9, 111.9), (100, 90, 100), (130, 125, 130),
+                                   (130, 80, 130), (None, 130, 130), (None, 85, 120), (110, 160, 145), (30, 20, 30)]:
       with self.subTest(limit=limit, speed=speed):
         self.limit = limit
         self.engage(speed)
@@ -100,22 +100,23 @@ class TestMapCruise(unittest.TestCase):
     self.tap(ButtonType.accelCruise)
     self.assertEqual(self.helper.map_cruise.state(True), 'paused')
     self.limit = 70
-    self.engage(135, button=ButtonType.accelCruise)
-    self.assertEqual(self.helper.v_cruise_kph, 70)
-    self.assertEqual(self.helper.map_cruise.state(True), 'active')
+    self.engage(135, initial=90, button=ButtonType.accelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 131)
+    self.assertEqual(self.helper.map_cruise.state(True), 'paused')
+    self.limit = 80
+    self.tick()
+    self.assertEqual(self.helper.v_cruise_kph, 80)
 
-  def test_override_ends_on_reacquisition_even_if_speed_matches(self):
+  def test_same_limit_after_gap_retains_set_until_speed_changes(self):
     self.limit = 100
-    self.engage(130)
-    self.tap(ButtonType.accelCruise)
+    self.engage(110)
     self.assertIsNone(self.helper.map_cruise.adjusting_kph)
-    for limit, expected in [(None, 101), (100, 100), (90, 90), (100, 100), (140, 140)]:
+    for limit, expected in [(None, 110), (100, 110), (90, 90), (100, 100), (140, 140)]:
       self.limit = limit
-      self.tick()
+      self.tick(ticks=100)
       self.assertEqual(self.helper.v_cruise_kph, expected)
 
-  def test_resume_uses_new_higher_limit(self):
-    self.helper.initialize_v_cruise(self.cs, 120)
+  def test_resume_uses_pre_update_set_even_when_first_enabled_frame_sees_higher_limit(self):
     self.limit = 90
     self.tick()
     self.enabled = False
@@ -125,17 +126,59 @@ class TestMapCruise(unittest.TestCase):
     self.tick(ButtonType.resumeCruise, False)
     self.helper.initialize_v_cruise(self.cs, 120)
     self.tick()
-    self.assertEqual(self.helper.v_cruise_kph, 110)
+    self.assertEqual(self.helper.v_cruise_kph, 90)
+    self.assertTrue(self.helper.map_cruise.driver_speed_override)
 
-  def test_resume_with_stale_data_does_not_raise_set_to_menu_speed(self):
-    self.engage(40)
-    self.assertEqual(self.helper.v_cruise_kph, 50)
-    self.limit = None
-    self.engage(40, button=ButtonType.accelCruise)
-    self.assertEqual(self.helper.v_cruise_kph, 50)
+  def test_delayed_resume_is_consumed_once_and_expires_on_cancel_set_or_timeout(self):
+    for edge, delay, expected in [(None, 3, 110), (ButtonType.cancel, 3, 80), (ButtonType.decelCruise, 3, 80), (None, RESUME_WINDOW + 1, 80)]:
+      with self.subTest(edge=edge, delay=delay):
+        self.limit = 100
+        self.engage(110)
+        self.enabled = False
+        self.cs.vEgo = 70 / 3.6
+        self.limit = 80
+        self.tick(ButtonType.accelCruise, True)
+        self.tick(ButtonType.accelCruise, False)
+        self.tick(edge)
+        self.tick(ticks=delay)
+        self.enabled = True
+        self.tick()
+        self.helper.initialize_v_cruise(self.cs, 120)
+        self.tick()
+        self.assertEqual(self.helper.v_cruise_kph, expected)
+        self.enabled = False
+        self.tick()
+        self.helper.initialize_v_cruise(self.cs, 120)
+        self.assertEqual(self.helper.v_cruise_kph, 80)
+
+  def test_first_limit_after_unmapped_set_or_resume_takes_over(self):
+    for button in (ButtonType.accelCruise, ButtonType.decelCruise):
+      with self.subTest(button=button):
+        self.limit = 50
+        self.engage(40)
+        self.limit = None
+        self.engage(125, button=button)
+        self.assertEqual(self.helper.v_cruise_kph, 50 if button == ButtonType.accelCruise else 125)
+        self.limit = 100
+        self.tick()
+        self.assertEqual(self.helper.v_cruise_kph, 100)
+
+  def test_gas_set_reselects_map_or_menu_without_changing_normal_minus(self):
     self.limit = 100
-    self.tick()
+    self.engage(110)
+    self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 109)
+    self.cs.gasPressed = True
+    self.cs.vEgo = 95 / 3.6
+    self.tap(ButtonType.decelCruise)
     self.assertEqual(self.helper.v_cruise_kph, 100)
+    self.limit = None
+    self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 120)
+    self.assertEqual(self.helper.map_cruise.state(True), 'fallback')
+    self.cs.vEgo = 127 / 3.6
+    self.tap(ButtonType.decelCruise)
+    self.assertEqual(self.helper.v_cruise_kph, 127)
 
   def test_stale_reordered_and_invalid_data_do_not_release_cap(self):
     self.helper.initialize_v_cruise(self.cs, 130)
@@ -249,7 +292,7 @@ class TestMapCruise(unittest.TestCase):
     self.tap(ButtonType.accelCruise)
     self.assertEqual(self.helper.v_cruise_kph, 71)
 
-  def test_manual_adjustment_during_map_loss_expires_at_first_limit(self):
+  def test_manual_adjustment_during_map_loss_expires_at_different_limit(self):
     self.helper.initialize_v_cruise(self.cs, 130)
     self.tick()
     self.limit = None
