@@ -54,7 +54,8 @@ def card_replay():
 
 
 def test_first_engagement_and_map_loss_publish_matching_cruise_and_ui_state(card_replay):
-  service, _, msg, step = card_replay
+  service, cs, msg, step = card_replay
+  cs.vEgo = 65 / 3.6
   state, applied = step(100.)
   assert applied == 75 and state.state == 'active'
   assert state.previewValid and state.previewAdvisory
@@ -75,18 +76,36 @@ def test_first_engagement_and_map_loss_publish_matching_cruise_and_ui_state(card
   assert applied == 115 and state.state == 'active'
 
 
-def test_set_at_high_speed_respects_existing_preview_and_new_reduction(card_replay):
+@pytest.mark.parametrize('speed,expected', [(60, 75), (75, 75), (90, 90), (125, 125), (150, 145)])
+def test_set_compares_speed_with_existing_preview_then_obeys_new_reduction(card_replay, speed, expected):
   _, cs, msg, step = card_replay
-  cs.vEgo = 125 / 3.6
+  cs.vEgo = speed / 3.6
   cs.buttonEvents = [car.CarState.ButtonEvent(type='decelCruise', pressed=False)]
   state, applied = step(100.)
-  assert applied == 75 and state.state == 'active' and not state.driverSpeedOverride
+  assert applied == expected and state.driverSpeedOverride == (expected > 75)
+  assert state.targetSpeed * 3.6 == pytest.approx(75)
+  assert state.previewValid and state.previewSpeed * 3.6 == pytest.approx(70)
   cs.buttonEvents = []
+  cs.vEgo = 95 / 3.6
+  msg.nextSpeedLimitDistance = 50.
   state, applied = step(100.1)
-  assert applied == 75
+  assert applied == expected and state.state == ('paused' if expected > 75 else 'active')
   msg.nextSpeedLimit = 60 / 3.6
   state, applied = step(100.2)
   assert applied == 65 and state.state == 'active' and not state.driverSpeedOverride
+
+
+@pytest.mark.parametrize('menu,speed,expected', [(120, 60, 70), (120, 90, 90), (60, 55, 60), (60, 90, 90)])
+def test_set_with_preview_only_uses_lower_of_menu_and_preview_before_speed_comparison(card_replay, menu, speed, expected):
+  service, cs, msg, step = card_replay
+  service.slc_settings = SLCSettings(advance=True)
+  service.initial_cruise_speed = menu
+  msg.speedLimit = 0.
+  cs.vEgo = speed / 3.6
+  assert step(100.)[1] == expected
+  assert step(100.1)[1] == expected
+  msg.speedLimit, msg.nextSpeedLimitValid = 70 / 3.6, False
+  assert step(100.2)[1] == 70
 
 
 def test_held_increase_during_map_loss_survives_recovery_and_serializes(card_replay):
@@ -212,6 +231,7 @@ def test_fresh_limit_after_advisory_engagement_replaces_set(card_replay):
 
 def test_override_of_lower_preview_expires_on_entry(card_replay):
   _, cs, msg, step = card_replay
+  cs.vEgo = 65 / 3.6
   assert step(100.)[1] == 75
   assert tap(cs, step, 'accelCruise', 100.)[1] == 76
   msg.nextSpeedLimitValid, msg.speedLimit = False, msg.nextSpeedLimit
@@ -265,11 +285,11 @@ def test_unmapped_set_uses_menu_only_at_engagement(card_replay, speed, expected,
   assert step(100.2)[1] == 105  # +5 applies only to the map
 
 
-@pytest.mark.parametrize('saved,limit,preview,expected', [
-  (120, 100, None, 120), (90, 110, None, 90), (120, None, None, 120),
-  (120, 100, 70, 70), (60, 100, 70, 60), (120, None, 70, 70),
+@pytest.mark.parametrize('saved,limit,preview,speed', [
+  (120, 100, None, 130), (90, 110, None, 130), (120, None, None, 130),
+  (110, 100, 70, 90), (60, 100, 70, 130), (120, None, 70, 50),
 ])
-def test_gm_resume_uses_last_request_through_press_and_release(card_replay, saved, limit, preview, expected):
+def test_gm_resume_uses_last_request_through_press_and_release(card_replay, saved, limit, preview, speed):
   service, cs, msg, step = card_replay
   service.slc_settings = SLCSettings(advance=True)
   service.initial_cruise_speed = 85
@@ -279,7 +299,7 @@ def test_gm_resume_uses_last_request_through_press_and_release(card_replay, save
   service.sm['carControl'] = car.CarControl(enabled=False)
   msg.speedLimit = (limit or 0) / 3.6
   msg.nextSpeedLimitValid, msg.nextSpeedLimit = preview is not None, (preview or 0) / 3.6
-  cs.vEgo = 130 / 3.6
+  cs.vEgo = speed / 3.6
   cs.buttonEvents = [car.CarState.ButtonEvent(type='accelCruise', pressed=True)]
   assert step(100.1)[1] == saved
   # The GM enable edge is in the previous carState. The first enabled frame
@@ -287,16 +307,16 @@ def test_gm_resume_uses_last_request_through_press_and_release(card_replay, save
   service.CS_prev = cs.as_reader().as_builder()
   cs.buttonEvents = []
   service.sm['carControl'] = car.CarControl(enabled=True)
-  assert step(100.11)[1] == expected
+  assert step(100.11)[1] == saved
   cs.buttonEvents = [car.CarState.ButtonEvent(type='accelCruise', pressed=False)]
-  assert step(100.2)[1] == expected
+  assert step(100.2)[1] == saved
   cs.buttonEvents = []
-  assert step(100.3)[1] == expected
+  assert step(100.3)[1] == saved
   msg.speedLimit, msg.nextSpeedLimitValid = 80 / 3.6, False
   assert step(100.4)[1] == 80
 
 
-def test_preview_in_gap_can_only_lower_a_fresh_gas_set(card_replay):
+def test_gas_set_can_capture_speed_above_a_preview_in_a_gap(card_replay):
   service, cs, msg, step = card_replay
   service.slc_settings = SLCSettings(advance=True)
   service.initial_cruise_speed = 60
@@ -307,4 +327,4 @@ def test_preview_in_gap_can_only_lower_a_fresh_gas_set(card_replay):
   assert step(100.1)[1] == 80
   assert tap(cs, step, 'decelCruise', 100.2)[1] == 70
   cs.vEgo = 100 / 3.6
-  assert tap(cs, step, 'decelCruise', 100.3)[1] == 80
+  assert tap(cs, step, 'decelCruise', 100.3)[1] == 100

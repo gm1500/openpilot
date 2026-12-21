@@ -173,7 +173,7 @@ class MapCruise:
     self._above_limit = bool(target is not None and selected > target)
 
   def select(self, speed_kph: float, fallback_kph: float, resume_kph: float | None = None) -> float:
-    """Apply SET or RES once. Only a qualified lower preview may cap either choice."""
+    """Compare SET with the preview-adjusted target. RES always recalls the saved speed."""
     target = self.target_kph
     if self._zone is not None:
       self._last_zone = self._zone
@@ -181,9 +181,11 @@ class MapCruise:
       selected = resume_kph
     else:
       base = self._current_target_kph if self._current_target_kph is not None else fallback_kph
+      # An existing preview can lower the map or menu choice, but never
+      # the speed captured on SET. Later changes still go through limit().
+      if self.preview_speed_ms is not None and target is not None:
+        base = min(base, target)
       selected = max(speed_kph, base)
-    if self.preview_speed_ms is not None and target is not None:
-      selected = min(selected, target)
     self._menu_selection = fallback_kph if resume_kph is None and target is None and selected == fallback_kph else None
     self._record_selection(selected)
     return selected
