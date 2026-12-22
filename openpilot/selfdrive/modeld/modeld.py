@@ -44,7 +44,8 @@ from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, 
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
 from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
-from openpilot.selfdrive.modeld.lane_policy import LanePolicy, is_enabled
+from openpilot.selfdrive.modeld.edge_centering import CenteringPolicy
+from openpilot.selfdrive.modeld.lane_policy import is_enabled
 from openpilot.selfdrive.modeld.helpers import MODELS_DIR, chestnut_present, chestnut_compiled, modeld_pkl_path, load_oob, wait_for_chestnut
 
 SEND_RAW_PRED = os.getenv('SEND_RAW_PRED')
@@ -354,7 +355,7 @@ def main(demo=False):
 
   DH = DesireHelper()
   nudgeless_supported = CP.brand == "gm" and bool(CP.flags & GMFlags.HAS_BSM)
-  lane_policy = LanePolicy(cloudlog)
+  lane_policy = CenteringPolicy(cloudlog)
 
   while True:
     # Keep receiving frames until we are at least 1 frame ahead of previous extra frame
@@ -476,6 +477,7 @@ def main(demo=False):
       action.desiredCurvature = lane_policy.update(
         model_output, action.desiredCurvature, v_ego, blinkers_active=sm['carState'].leftBlinker or sm['carState'].rightBlinker,
         lane_policy_enabled=lane_policy_enabled and lateral_inputs_valid, lateral_active=centering_allowed, steering_pressed=sm['carState'].steeringPressed,
+        hybrid_enabled=bool(params.get("HybridCentering", return_default=True)), edge_only_enabled=bool(params.get("EdgeOnlyCentering", return_default=True)),
         frame_time=meta_main.timestamp_eof / 1e9, lane_change_active=DH.lane_change_state != log.LaneChangeState.off)
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,

@@ -7,10 +7,12 @@ PATH_END_FADE_FRACTION = .12
 
 PAINT_BLUE = (97, 183, 230)
 PAINT_GREEN = (128, 216, 166)
+STOCK_ORANGE = (255, 115, 0)
+NO_POLICY_COLORS = (None,) * 4, (None,) * 2
 
 
 def lane_policy_colors(ui, now):
-  """Only highlight the actual painted boundaries selected by the current model."""
+  """Return separate highlights for the model's four lane lines and two road edges."""
   sm = ui.sm
 
   def fresh(service):
@@ -18,15 +20,18 @@ def lane_policy_colors(ui, now):
             0 <= now - sm.recv_time[service] < .3 and 0 <= now - sm.logMonoTime[service] * 1e-9 < .3)
 
   if not ui.started or not ui.lane_policy_enabled or not fresh('modelV2'):
-    return (None,) * 4
+    return NO_POLICY_COLORS
   state = sm['modelV2'].lanePolicy
   if not state.valid or not state.enabled:
-    return (None,) * 4
+    return NO_POLICY_COLORS
 
   controlling = (state.active and fresh('carControl') and fresh('carState') and
                  sm['carControl'].latActive and not sm['carState'].steeringPressed)
   color = PAINT_GREEN if controlling else PAINT_BLUE
-  return (None, color if state.leftSource == 'painted' else None, color if state.rightSource == 'painted' else None, None)
+  sources = state.leftSource, state.rightSource
+  lines = (None, *(color if source == 'painted' else None for source in sources), None)
+  edges = tuple(STOCK_ORANGE if controlling and source == 'roadEdge' else None for source in sources)
+  return lines, edges
 
 
 def nominal_lane_width(transform, rect, ground_height, half_width, offset=(0., 0.)):

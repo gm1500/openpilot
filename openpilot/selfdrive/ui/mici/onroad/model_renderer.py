@@ -9,7 +9,7 @@ from openpilot.selfdrive.ui.ui_state import ui_state, UIStatus
 from openpilot.selfdrive.ui.mici.onroad import blend_colors
 from openpilot.selfdrive.ui.mici.onroad.status import StatusFade
 from openpilot.selfdrive.ui.onroad.model_renderer import ModelRenderer as BaseModelRenderer, LeadVehicle, CLIP_MARGIN, MAX_DRAW_DISTANCE, STOCK_PATH_GRADIENT
-from openpilot.selfdrive.ui.onroad.overlay_style import lane_policy_colors
+from openpilot.selfdrive.ui.onroad.overlay_style import STOCK_ORANGE, PAINT_GREEN, lane_policy_colors
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.polygon import Gradient, draw_polygon
 
@@ -216,7 +216,7 @@ class ModelRenderer(BaseModelRenderer):
       if high_torque and (left == (torque > 0)):
         color = blend_colors(
           color,
-          rl.Color(255, 115, 0, int(alpha * 255)),  # orange
+          rl.Color(*STOCK_ORANGE, int(alpha * 255)),
           np.interp(abs(torque), [0.6, 0.8], [0.0, 1.0])
         )
     else:
@@ -226,22 +226,26 @@ class ModelRenderer(BaseModelRenderer):
 
   def _draw_lane_lines(self):
     """Keep high-torque warnings above lane-centering colors."""
-    colors = lane_policy_colors(ui_state, time.monotonic())
+    colors, edge_colors = lane_policy_colors(ui_state, time.monotonic())
     offset = self._draw_offset()
 
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size == 0:
         continue
 
-      color = self._get_ll_color(float(self._lane_line_probs[i]), i in (1, 2), i in (0, 1), colors[i])
+      adjacent = i in (1, 2)
+      # Don't apply Mici's engaged green to paint beside a selected road edge.
+      paint = (255, 255, 255) if adjacent and edge_colors[i - 1] else colors[i]
+      color = self._get_ll_color(float(self._lane_line_probs[i]), adjacent, i in (0, 1), paint)
       self._draw_overlay(lane_line.projected_points + offset, color)
 
     for i, road_edge in enumerate(self._road_edges):
       if road_edge.projected_points.size == 0:
         continue
 
-      # if closest lane lines are not confident, make road edges green
-      color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), float(self._lane_line_probs[i + 1]) < 0.25, i == 0)
+      adjacent = edge_colors[i] is not None or self._lane_line_probs[i + 1] < 0.25
+      paint = (255, 255, 255) if colors[i + 1] == PAINT_GREEN else edge_colors[i]
+      color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), adjacent, i == 0, paint)
       self._draw_overlay(road_edge.projected_points + offset, color)
 
   def _draw_path(self):

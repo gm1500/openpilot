@@ -4,7 +4,7 @@ from enum import IntEnum
 from collections.abc import Callable
 from openpilot.selfdrive.ui.layouts.settings.developer import DeveloperLayout
 from openpilot.selfdrive.ui.layouts.settings.device import DeviceLayout
-from openpilot.selfdrive.ui.layouts.settings.aol import AOLLayout
+from openpilot.selfdrive.ui.layouts.settings.aol import LaneCenteringLayout
 from openpilot.selfdrive.ui.layouts.settings.sentry import SentryLayout
 from openpilot.selfdrive.ui.layouts.settings.slc import SLCLayout
 from openpilot.selfdrive.ui.layouts.settings.firehose import FirehoseLayout
@@ -42,7 +42,7 @@ class PanelType(IntEnum):
   DEVELOPER = 5
   SENTRY = 6
   SLC = 7
-  AOL = 8
+  LANE_CENTERING = 8
 
 
 @dataclass
@@ -68,7 +68,7 @@ class SettingsLayout(Widget):
       PanelType.SOFTWARE: PanelInfo(tr_noop("Software"), SoftwareLayout()),
       PanelType.FIREHOSE: PanelInfo(tr_noop("Firehose"), FirehoseLayout()),
       PanelType.DEVELOPER: PanelInfo(tr_noop("Developer"), DeveloperLayout()),
-      PanelType.AOL: PanelInfo(tr_noop("AOL"), AOLLayout()),
+      PanelType.LANE_CENTERING: PanelInfo(tr_noop("Lane Centering"), LaneCenteringLayout()),
       PanelType.SLC: PanelInfo(tr_noop("SLC"), SLCLayout()),
       PanelType.SENTRY: PanelInfo(tr_noop("Sentry"), SentryLayout()),
     }
@@ -134,11 +134,15 @@ class SettingsLayout(Widget):
       text_color = TEXT_SELECTED if is_selected else TEXT_NORMAL
       # Draw button text (right-aligned)
       panel_name = tr(panel_info.name)
-      text_size = measure_text_cached(self._font_medium, panel_name, 65)
+      font_size = 65
+      text_size = measure_text_cached(self._font_medium, panel_name, font_size)
+      if text_size.x > button_rect.width:
+        font_size = int(font_size * button_rect.width / text_size.x)
+        text_size = measure_text_cached(self._font_medium, panel_name, font_size)
       text_pos = rl.Vector2(
         button_rect.x + button_rect.width - text_size.x, button_rect.y + (button_rect.height - text_size.y) / 2
       )
-      rl.draw_text_ex(self._font_medium, panel_name, text_pos, 65, 0, text_color)
+      rl.draw_text_ex(self._font_medium, panel_name, text_pos, font_size, 0, text_color)
 
       # Store button rect for click detection
       panel_info.button_rect = button_rect

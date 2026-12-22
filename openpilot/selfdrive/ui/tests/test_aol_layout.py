@@ -9,6 +9,48 @@ from openpilot.selfdrive.ui.onroad.aol_button import AOLButtonState, button_colo
 from openpilot.system.ui.widgets import list_view
 
 
+def test_lane_centering_defaults_dependencies_and_hud_sync(monkeypatch, tmp_path):
+  params = Params(str(tmp_path/'params'))
+  monkeypatch.setattr(ui, 'Params', lambda: params)
+  monkeypatch.setattr(ui.ui_state, 'params', params)
+  monkeypatch.setattr(ui.ui_state, 'lane_policy_enabled', True)
+  monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
+  monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
+  layout = ui.LaneCenteringLayout()
+  normal, hybrid, edge = (item.action_item for item in (layout.normal, layout.hybrid, layout.edge_only))
+  assert normal.get_state() and hybrid.get_state() and not edge.get_state()
+  assert hybrid.enabled and edge.enabled
+  for child in (layout.hybrid, layout.edge_only):
+    child.set_position(100, 200)
+    child.set_parent_rect(rl.Rectangle(100, 0, 1000, 800))
+    assert child.rect.x == 100 + ui.IndentedToggle.INDENT
+    assert child.rect.width == 1000 - ui.IndentedToggle.INDENT
+
+  hybrid.toggle._callback(False)
+  edge.toggle._callback(True)
+  layout._update_state()
+  assert not hybrid.get_state() and edge.get_state()
+  normal.toggle._callback(False)
+  layout._update_state()
+  assert not ui.ui_state.lane_policy_enabled
+  assert not normal.get_state() and not hybrid.enabled and not edge.enabled
+  assert layout.enable.action_item.enabled and layout.nudgeless.action_item.enabled
+  hybrid.toggle._callback(True)
+  edge.toggle._callback(False)
+  for flag in (ParamKeyFlag.CLEAR_ON_ONROAD_TRANSITION, ParamKeyFlag.CLEAR_ON_MANAGER_START):
+    params.clear_all(flag)
+    saved = Params(str(tmp_path/'params'))
+    assert saved.get('LanePolicyEnabled') is False
+    assert saved.get('HybridCentering') is False
+    assert saved.get('EdgeOnlyCentering') is True
+
+  # A long press on the following-distance button changes the same master preference.
+  ui.ui_state.set_lane_policy_enabled(True)
+  layout._update_state()
+  assert normal.get_state() and hybrid.enabled and edge.enabled
+  assert not hybrid.get_state() and edge.get_state()
+
+
 def test_aol_page_preferences_units_and_persistence(monkeypatch, tmp_path):
   params = Params(str(tmp_path/'params'))
   params.put_bool('AlwaysOnLateral', True, block=True)
@@ -16,9 +58,10 @@ def test_aol_page_preferences_units_and_persistence(monkeypatch, tmp_path):
   monkeypatch.setattr(ui.ui_state, 'set_always_on_lateral', lambda value: params.put_bool('AlwaysOnLateral', value, block=True))
   monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
   monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
-  layout = ui.AOLLayout()
-  assert [item.title for item in layout.items] == ['Always on Steering', 'Steer when braking', 'Steer above',
-                                                  'Show AOL Alerts', 'Nudgeless Lane Changes', 'Also in AOL Mode']
+  layout = ui.LaneCenteringLayout()
+  assert [item.title for item in layout.items] == [
+    'Normal centering', 'Hybrid centering', 'Edge-only centering', 'Always on Steering', 'Steer when braking',
+    'Steer above', 'Show AOL Alerts', 'Nudgeless Lane Changes', 'Also in AOL Mode']
   assert not AOLSettings.read(params).steer_when_braking
   layout.braking.action_item.toggle._callback(True)
   assert AOLSettings.read(Params(str(tmp_path/'params'))).steer_when_braking
@@ -48,7 +91,7 @@ def test_aol_alert_preference_defaults_and_persists(monkeypatch, tmp_path):
   monkeypatch.setattr(ui, 'Params', lambda: params)
   monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
   monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
-  layout = ui.AOLLayout()
+  layout = ui.LaneCenteringLayout()
   assert not layout.show_alerts.action_item.get_state()
   assert not AOLSettings.read(params).show_alerts
   assert layout.show_alerts.action_item.enabled
@@ -74,7 +117,7 @@ def test_nudgeless_settings_defaults_dependencies_and_persistence(monkeypatch, t
   monkeypatch.setattr(ui, 'Params', lambda: params)
   monkeypatch.setattr(list_view.gui_app, 'font', lambda *args: rl.Font())
   monkeypatch.setattr(list_view, 'measure_text_cached', lambda font, text, size: rl.Vector2(len(text)*20, 40))
-  layout = ui.AOLLayout()
+  layout = ui.LaneCenteringLayout()
   assert not layout.nudgeless.action_item.get_state()
   assert not layout.aol_nudgeless.action_item.get_state()
   assert not layout.aol_nudgeless.action_item.enabled
@@ -86,8 +129,8 @@ def test_nudgeless_settings_defaults_dependencies_and_persistence(monkeypatch, t
   assert layout.aol_nudgeless.action_item.enabled
   layout.aol_nudgeless.set_position(100, 200)
   layout.aol_nudgeless.set_parent_rect(rl.Rectangle(100, 0, 1000, 800))
-  assert layout.aol_nudgeless.rect.x == 100 + ui.AOLLaneChangeOption.INDENT
-  assert layout.aol_nudgeless.rect.width == 1000 - ui.AOLLaneChangeOption.INDENT
+  assert layout.aol_nudgeless.rect.x == 100 + ui.IndentedToggle.INDENT
+  assert layout.aol_nudgeless.rect.width == 1000 - ui.IndentedToggle.INDENT
 
   layout.aol_nudgeless.action_item.toggle._callback(True)
   for aol_enabled, nudgeless_enabled in ((False, False), (False, True), (True, False), (True, True)):

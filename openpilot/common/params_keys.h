@@ -43,6 +43,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"OfflineMapRequest", {PERSISTENT, JSON}},
     {"OfflineMapStatus", {CLEAR_ON_MANAGER_START | DONT_LOG, JSON}},
     {"LanePolicyEnabled", {PERSISTENT, BOOL, "1"}},
+    {"HybridCentering", {PERSISTENT, BOOL, "1"}},
+    {"EdgeOnlyCentering", {PERSISTENT, BOOL, "0"}},
     {"NudgelessLaneChange", {PERSISTENT, BOOL, "0"}},
     {"AolNudgelessLaneChange", {PERSISTENT, BOOL, "0"}},
     {"AlwaysOnLateral", {PERSISTENT, BOOL, "0"}},

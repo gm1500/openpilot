@@ -178,9 +178,14 @@ struct LanePolicyState {
   active @2 :Bool;
   leftSource @3 :BoundarySource;
   rightSource @4 :BoundarySource;
+  edgeWidth @5 :Float32;       # m, corridor before any closer paint limits the target
+  limitedWidth @6 :Float32;    # m, corridor after the live paint check
+  edgeOffset @7 :Float32;      # m, conservative target relative to E2E, positive right
+  edgeCorrection @8 :Float32;  # 1/m, applied curvature contribution
   enum BoundarySource {
     none @0;
     painted @1;
     learnedWidth @2; # opposite current painted line plus a qualified remembered width
+    roadEdge @3;
   }
 }

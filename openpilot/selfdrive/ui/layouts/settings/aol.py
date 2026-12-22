@@ -1,4 +1,4 @@
-"""Always-on steering preferences."""
+"""Lane centering and always-on steering preferences."""
 from openpilot.common.constants import CV
 from openpilot.common.params import Params
 from openpilot.selfdrive.car.aol_settings import AOLSettings
@@ -30,8 +30,8 @@ class AOLSpeedButtons(MultipleButtonAction):
       self.params.put('AolMinSpeedKph', speed * scale, block=True)
 
 
-class AOLLaneChangeOption(ListItem[ToggleAction]):
-  """Indent the dependent AOL option under Nudgeless Lane Changes."""
+class IndentedToggle(ListItem[ToggleAction]):
+  """Keep the switch aligned while indenting a dependent setting."""
   INDENT = 60
 
   def set_position(self, x, y):
@@ -42,10 +42,19 @@ class AOLLaneChangeOption(ListItem[ToggleAction]):
     self._rect.width = max(0, parent_rect.width - self.INDENT)
 
 
-class AOLLayout(Widget):
+class LaneCenteringLayout(Widget):
   def __init__(self):
     super().__init__()
     self.params = Params()
+    self.normal = toggle_item('Normal centering',
+      'Use detected lane markings to help center the vehicle. Hold the following-distance button on the screen to change this setting.',
+      initial_state=self.params.get('LanePolicyEnabled', return_default=True), callback=ui_state.set_lane_policy_enabled)
+    self.hybrid = self._centering_option('HybridCentering', 'Hybrid centering',
+      'Center between a lane line and a road edge when they form a stable lane of suitable width. ' +
+      'A closer lane marking immediately limits or stops the correction. An edge used for steering appears orange.')
+    self.edge_only = self._centering_option('EdgeOnlyCentering', 'Edge-only centering',
+      'Center between two road edges when lane lines are unavailable and the road is about one lane wide. ' +
+      'Both edges appear orange when used for steering. A closer lane marking stops this mode immediately.')
     self.enable = toggle_item('Always on Steering',
       'Keep steering assistance ready when cruise is off. Cancel cancels cruise only. ' +
       'Driver monitoring remains required. Orange hands flash before attempting recovery from a cleared temporary fault. ' +
@@ -70,16 +79,31 @@ class AOLLayout(Widget):
       'If blocked, cancel the signal and try again when clear.',
       initial_state=self.params.get('NudgelessLaneChange', return_default=True),
       callback=lambda value: self.params.put_bool('NudgelessLaneChange', value, block=True))
-    self.aol_nudgeless = AOLLaneChangeOption('Also in AOL Mode', description=
+    self.aol_nudgeless = IndentedToggle('Also in AOL Mode', description=
       'Extend Nudgeless Lane Changes to AOL steering while cruise is off. ' +
       'Requires Always on Steering and Nudgeless Lane Changes. When off, AOL does not initiate lane changes.',
       action_item=ToggleAction(initial_state=self.params.get('AolNudgelessLaneChange', return_default=True),
         callback=lambda value: self.params.put_bool('AolNudgelessLaneChange', value, block=True)))
-    self.items = [self.enable, self.braking, self.speed, self.show_alerts, self.nudgeless, self.aol_nudgeless]
+    self.items = [self.normal, self.hybrid, self.edge_only,
+                  self.enable, self.braking, self.speed, self.show_alerts, self.nudgeless, self.aol_nudgeless]
     self.scroller = self._child(Scroller(self.items, spacing=0, line_separator=True))
     self._update_state()
 
+  def _centering_option(self, key: str, title: str, description: str) -> IndentedToggle:
+    def save(value: bool):
+      if self.params.get('LanePolicyEnabled', return_default=True):
+        self.params.put_bool(key, value, block=True)
+
+    return IndentedToggle(title, description=description,
+      action_item=ToggleAction(initial_state=self.params.get(key, return_default=True), callback=save))
+
   def _update_state(self):
+    centering = bool(self.params.get('LanePolicyEnabled', return_default=True))
+    self.normal.action_item.set_state(centering)
+    for key, option in (('HybridCentering', self.hybrid), ('EdgeOnlyCentering', self.edge_only)):
+      option.action_item.set_state(bool(self.params.get(key, return_default=True)))
+      option.action_item.set_enabled(centering)
+
     enabled = bool(self.params.get('AlwaysOnLateral', return_default=True))
     self.enable.action_item.set_state(enabled)
     self.braking.action_item.set_state(self.params.get_bool('AolSteerWhenBraking'))

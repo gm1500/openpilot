@@ -258,7 +258,7 @@ class ModelRenderer(Widget):
 
   def _draw_lane_lines(self):
     """Draw lane lines and road edges"""
-    colors = lane_policy_colors(ui_state, time.monotonic())
+    colors, edge_colors = lane_policy_colors(ui_state, time.monotonic())
     for i, lane_line in enumerate(self._lane_lines):
       if lane_line.projected_points.size == 0:
         continue
@@ -272,7 +272,7 @@ class ModelRenderer(Widget):
         continue
 
       alpha = np.clip(1.0 - self._road_edge_stds[i], 0.0, 1.0)
-      color = rl.Color(255, 0, 0, int(alpha * 255))
+      color = rl.Color(*(edge_colors[i] or (255, 0, 0)), int(alpha * 255))
       self._draw_overlay(road_edge.projected_points, color)
 
   def _draw_path(self):
