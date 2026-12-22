@@ -764,3 +764,90 @@ def test_width_margin_bridge_requires_recent_precise_qualification(bad):
   step(policy, data, frames=8 if bad == 'long_gap' else 1)
   assert not policy.active and not policy.blending
   assert policy.learned_width is None
+
+
+def test_precise_paint_can_finish_arming_inside_the_lower_width_margin():
+  policy = LanePolicy()
+  seed = perception(width=2.714, offset=-.20)
+  narrow = perception(width=2.65, offset=-.18, probability=.98)
+  step(policy, seed, lane_change_active=True)
+  assert step(policy, narrow, frames=20) == 0.
+  assert not policy.blending
+  step(policy, seed)
+  for width in np.linspace(2.69, 2.62, round(ARM_TIME / DT) - 2):
+    assert step(policy, perception(width=width, offset=-.2, probability=.98)) == 0.
+  assert policy.blending and not policy.active
+  assert -ENGAGE_STEP <= step(policy, narrow) < 0.
+  assert policy.active and policy.last_center_offset == pytest.approx(-.18)
+  assert policy.left_source == policy.right_source == 'painted'
+  assert policy.width_time == pytest.approx(DT)
+  assert policy.learned_width == pytest.approx(2.714)
+
+  # Only subsequent active measurements establish the ordinary width history.
+  step(policy, narrow, frames=80)
+  assert step(policy, perception(width=2.491, offset=-.18)) < 0.
+  assert policy.active
+
+
+@pytest.mark.parametrize('bad', ['weak_seed', 'uncertain_seed', 'short_seed', 'moving_seed', 'low_speed', 'path_outlier'])
+def test_lower_margin_requires_a_precise_settled_start(bad):
+  policy = LanePolicy()
+  seed = perception(width=2.72, probability=.94 if bad == 'weak_seed' else .99,
+                    std=.11 if bad == 'uncertain_seed' else .05, horizon=45. if bad == 'short_seed' else 100.)
+  if bad == 'moving_seed':
+    seed['lane_lines'][0, :, :, 0] += .006 * np.asarray(ModelConstants.X_IDXS)
+  if bad == 'path_outlier':
+    seed['plan'][0, :, 1] = .04 * seed['plan'][0, :, 0]
+  step(policy, seed, v_ego=12. if bad == 'low_speed' else 30.)
+  assert step(policy, perception(width=2.65), frames=25, v_ego=30.) == 0.
+  assert not policy.active and not policy.blending
+
+
+@pytest.mark.parametrize('bad', ['weak', 'uncertain', 'near_pinch', 'taper', 'offset', 'jump', 'rate', 'path', 'split',
+                                 'low_speed', 'normal_weak', 'different_lane', 'driver', 'signal', 'change', 'intent', 'stale'])
+def test_width_margin_credit_does_not_survive_interruption(bad):
+  policy = LanePolicy()
+  step(policy, perception(width=2.72))
+  step(policy, perception(width=2.66), frames=round(ARM_TIME / DT) - 2)
+  assert policy.arm_time == pytest.approx(ARM_TIME - DT)
+  data = perception(width=2.65)
+  options = {}
+  if bad == 'weak':
+    data['lane_lines_prob'][0, 3] = .94
+  elif bad == 'uncertain':
+    data['lane_lines_stds'][0, 2, 0, 0] = .101
+  elif bad == 'near_pinch':
+    data['lane_lines'][0, 2, 0, 0] -= .06
+  elif bad == 'taper':
+    data = perception(width=2.61)  # small step but >10 cm from the original width
+  elif bad == 'offset':
+    data = perception(width=2.65, offset=.40)
+  elif bad == 'jump':
+    data = perception(width=2.65, offset=.10)
+  elif bad == 'rate':
+    data['lane_lines'][0, :, :, 0] += .006 * np.asarray(ModelConstants.X_IDXS)
+  elif bad == 'path':
+    data['plan_stds'][0, :, 1] = .51
+  elif bad == 'split':
+    data['lane_lines'][0, 2, :, 0] += .003 * np.asarray(ModelConstants.X_IDXS)
+  elif bad == 'low_speed':
+    options['v_ego'] = 15.
+  elif bad == 'normal_weak':
+    data = perception(width=2.72, probability=.60)
+  elif bad == 'different_lane':
+    data = perception(width=3.60, offset=-.65)
+  elif bad == 'driver':
+    options['steering_pressed'] = True
+  elif bad == 'signal':
+    options['blinkers_active'] = True
+  elif bad == 'change':
+    options['lane_change_active'] = True
+  elif bad == 'intent':
+    data['desire_state'][0, 4] = .2
+  elif bad == 'stale':
+    policy.geometry_time = 10.
+    options['frame_time'] = 10.3
+  assert step(policy, data, e2e_curvature=.0003, v_ego=options.pop('v_ego', 30.), **options) == .0003
+  assert not policy.active and not policy.blending
+  step(policy, perception(width=2.65), frames=20)
+  assert not policy.active and policy.learned_width is None

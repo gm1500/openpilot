@@ -25,6 +25,10 @@ NARROW_RETAIN_STD = 0.10                     # m, maximum near-field uncertainty
 CONSENSUS_NARROW_LOW = 2.45                  # m; completed width history and three agreeing live shapes only
 LEARNED_NARROW_SPREAD = 0.35                 # m, only when the live width agrees with a completed width history
 ARM_WIDTH_TIME = 0.25                       # s of normal admission before bridging a brief width-margin dip
+ARM_WIDTH_PROB = 0.95                       # both live lines when counting frames inside the admission margin
+ARM_WIDTH_SPREAD = 0.10                     # m, maximum variation from the vehicle through the full fit
+ARM_MAX_OFFSET = 0.35                       # m, keep the vehicle near the middle during margin qualification
+ARM_MAX_LAT_RATE = 0.15                     # m/s, avoid acquiring a narrow pair while still crossing the lane
 ARM_TIME = 0.75                             # s of qualified two-line confidence
 WIDTH_LEARN_TIME = 3.0                      # s of precise, consistent two-line measurements
 WIDTH_LEARN_GAP = 0.75                      # s pause allowed; missing frames earn no confidence
@@ -258,6 +262,8 @@ class LanePolicy:
     self.curve_release_frames = 0
     self.active = False
     self.arm_time = self.correction = 0.0
+    self.arm_width_ref: float | None = None
+    self.used_width_margin = False
     self.last_turn_sign = self.last_curve_sign = 0
     self.turn_release = 0.0
     self.learned_width = None
@@ -310,6 +316,18 @@ class LanePolicy:
       )))
       self.last_anchor_time = now
 
+  def _stable_arm_pair(self, x: np.ndarray, left: np.ndarray, right: np.ndarray, speed: float, width: float) -> bool:
+    """Check the full painted corridor, including the near field while settling after a lane change."""
+    if speed < LOW_SPEED_END or self.arm_width_ref is None or abs(width - self.arm_width_ref) > MIN_WIDTH_MARGIN:
+      return False
+    widths = (right - left)[x <= WIDTH_FIT_END]
+    if not (np.min(widths) >= MIN_LANE_WIDTH and np.ptp(widths) <= ARM_WIDTH_SPREAD and
+            np.max(widths) <= MAX_LANE_WIDTH - MIN_WIDTH_MARGIN):
+      return False
+    offset, heading = near_geometry(.5 * (left + right), x)
+    return (abs(offset) <= ARM_MAX_OFFSET and abs(speed * heading) <= ARM_MAX_LAT_RATE and
+            (self.last_center_offset is None or abs(offset - self.last_center_offset) <= MOTION_MAX_STEP))
+
   def _centerline(self, output: dict[str, np.ndarray], x: np.ndarray, speed: float = 0.) -> tuple[np.ndarray | None, bool, bool]:
     """Return the center, corroborated pair status and strong-paint status."""
     left, right = output['lane_lines'][0, 1:3, :, 0].astype(np.float64)
@@ -354,6 +372,24 @@ class LanePolicy:
     if valid_left and valid_right:
       strong = min(left_prob, right_prob) >= STRONG_LINE_PROB
       width, valid_width = lane_width(left, right, fit, retaining=self.active and strong)
+      margin_arm = False
+      if not self.active:
+        # Only a normal-width start can seed a run. Pin its width so a gradual
+        # taper cannot qualify through a series of small changes.
+        if self.arm_time == 0.:
+          self.arm_width_ref = width if valid_width else None
+        if self.arm_width_ref is not None:
+          stable = (corroborated and position[0, 0] <= WIDTH_FIT_START and position[-1, 0] >= WIDTH_FIT_END and
+                    min(left_prob, right_prob) >= ARM_WIDTH_PROB and
+                    np.all(near_stds <= NARROW_RETAIN_STD) and self._stable_arm_pair(x, left, right, speed, width))
+          if not stable:
+            self.arm_width_ref = None
+            if self.used_width_margin:
+              return None, False, False  # never transfer margin credit to a weaker or different pair
+          elif not valid_width:
+            margin_arm = True
+            self.used_width_margin = True
+            valid_width = True
       trusted_width = (self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
                        self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE and
                        abs(width - self.learned_width) <= WIDTH_LEARN_CHANGE)
@@ -398,7 +434,8 @@ class LanePolicy:
         arm_pair = not width_gap and corroborated
         width_confident = min(left_prob, right_prob) >= .90 and max(left_prob, right_prob) >= .95
         width_geometry = self.geometry_consensus in ('all', 'path', 'unavailable') and width >= MIN_LANE_WIDTH
-        if not width_gap and width_geometry and width_confident and consistent_pair:
+        # Admission-margin frames can qualify the live pair, never a single-line fallback.
+        if not margin_arm and not width_gap and width_geometry and width_confident and consistent_pair:
           if self.learned_width is None or abs(width - self.learned_width) > WIDTH_LEARN_CHANGE:
             self.learned_width, self.width_time = width, 0.0
           alpha = self.geometry_dt / (1.0 + self.geometry_dt)
