@@ -13,7 +13,9 @@ import numpy as np
 from openpilot.selfdrive.modeld.constants import ModelConstants
 from openpilot.selfdrive.modeld.lane_geometry import SHAPE_AGREE
 from openpilot.selfdrive.modeld.lane_policy import (
-  DT, ENGAGE_STEP, MAX_LANE_CHANGE_PROB, MIN_CENTERING_SPEED, RELEASE_STEP, SPATIAL_MIN_HORIZON, TURN_THRESHOLD, LanePolicy, inner_probs,
+  CONSENSUS_NARROW_LOW, DT, ENGAGE_STEP, MAX_LANE_CHANGE_PROB, MIN_CENTERING_SPEED, MIN_LANE_WIDTH, MOTION_MAX_STEP, RELEASE_STEP,
+  PAINT_GAP_TIME, SINGLE_LINE_RETAIN_PROB, SINGLE_LINE_STD, SPATIAL_MAX_WIDTH, SPATIAL_MIN_HORIZON, TURN_THRESHOLD,
+  WIDTH_LEARN_CHANGE, WIDTH_LEARN_STD, WIDTH_LEARN_TIME, LanePolicy, inner_probs,
 )
 
 X = np.asarray(ModelConstants.X_IDXS)
@@ -26,6 +28,10 @@ SPATIAL_GAP = .25  # s, width only, never hold a correction
 SPATIAL_GRID = np.unique(np.r_[SAMPLES, np.arange(0., 56.)])
 BRIDGE_TIME = .50     # s since the last real spatial width measurement
 BRIDGE_DISTANCE = 12.  # m, whichever expires first
+WEIGHTED_TIME = 8.  # s since the last Normal pair
+WEIGHTED_DISTANCE = 150.  # m
+WEIGHTED_PAUSE = 1.  # s without steering, including requalification
+WEIGHTED_VOTES = 3
 MAX_PAINT_INSET = .75  # m, larger separations can include a shoulder or a split
 HYBRID_FRAMES = round(1. / DT)
 EDGE_FRAMES = round(2. / DT)
@@ -113,7 +119,8 @@ class WidthBridge:
   frames: int = 0
 
 
-def _fit(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: bool, *, allow_bridge: bool) -> BoundaryFit | None:
+def _fit(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: bool, *,
+         allow_bridge: bool, allow_pair: bool = False) -> BoundaryFit | None:
   """Align live boundaries and E2E once, including the model knots between grid points."""
   desire = output['desire_state'][0, 1:5]  # turns and lane changes
   if desire.shape != (4,) or not np.all(desire >= 0.) or not np.sum(desire) <= MAX_LANE_CHANGE_PROB:
@@ -127,8 +134,8 @@ def _fit(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: b
   if edges_only:
     if not edge_only:
       return None
-  elif not hybrid or probs[anchor] < .70 or probs[other] >= .70:
-    return None  # leave a pair of confident lines to Normal, including disputed pairs
+  elif not hybrid or probs[anchor] < .70 or (probs[other] >= .70 and not allow_pair):
+    return None
 
   lines, edges, plan = output['lane_lines'], output['road_edges'], output['plan']
   if (lines.shape != (1, 4, len(X), 2) or edges.shape != (1, 2, len(X), 2) or
@@ -180,8 +187,8 @@ def _fit(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: b
 def _corridor(fit: BoundaryFit, active: bool) -> Corridor | None:
   anchor, edges_only, probs, ls, es = fit.anchor, fit.edges_only, fit.probs, fit.ls, fit.es
   other = 1 - anchor
-  if not edges_only and es[other] > SPATIAL_EDGE_STD:
-    return None  # only a previously qualified width may bridge this observation
+  if not edges_only and (probs[other] >= .70 or es[other] > SPATIAL_EDGE_STD):
+    return None  # a paint pair or uncertain edge cannot qualify direct edge steering
   x, count, all_paint, all_road = fit.x, fit.count, fit.paint, fit.road
   paint, road = all_paint[:, :count], all_road[:, :count]
   left, right = road
@@ -291,9 +298,133 @@ def _bounded_correction(error: float, speed: float, curvature: float, authority:
   return min(target, limit)
 
 
+class WeightedPaintWidth:
+  """Hybrid can retain a measured painted width without promoting it to Normal's long-term learner."""
+
+  def __init__(self):
+    self.clear()
+
+  def clear(self) -> None:
+    self.width: float | None = None
+    self.low, self.high = math.inf, -math.inf
+    self.credit = self.age = self.travel = 0.
+    self.previous: tuple[float, float] | None = None
+    self.anchor: int | None = None
+    self.sources: tuple[str, str] | None = None
+    self.paused = self.magnitude = 0.
+    self.votes = 0
+
+  @property
+  def ready(self) -> bool:
+    return self.width is not None and self.credit >= WIDTH_LEARN_TIME and (self.anchor is not None or self.age == 0.)
+
+  @staticmethod
+  def _widths(fit: BoundaryFit) -> np.ndarray | None:
+    left, right = fit.paint[1:3]
+    widths = right - left
+    # Edges may veto the pair. They never supply a width or widen a target.
+    if (fit.edges_only or fit.x[-1] < SPATIAL_MIN_HORIZON or np.any(fit.paint[:-1] > fit.paint[1:]) or
+        np.any(fit.road[0] > left) or np.any(fit.road[1] < right) or np.any(left >= 0.) or np.any(right <= 0.) or
+        np.min(widths) < CONSENSUS_NARROW_LOW or np.max(widths) > SPATIAL_MAX_WIDTH or np.ptp(widths) > SHAPE_AGREE):
+      return None
+    return widths
+
+  def observe(self, fit: BoundaryFit, dt: float) -> None:
+    # Only an active Normal pair earns credit. Score the weaker line and
+    # worse uncertainty separately, with at most one observation per tick.
+    widths = self._widths(fit)
+    left, right = fit.paint[1:3]
+    confidence = min(1., (min(fit.probs) - .70) / .25)
+    precision = min(1., (WIDTH_LEARN_STD - float(max(fit.ls))) / .10)
+    if (widths is None or min(fit.probs) < .70 or max(fit.ls) > WIDTH_LEARN_STD or np.min(widths) < MIN_LANE_WIDTH or
+        max(np.ptp(left), np.ptp(right)) > SHAPE_AGREE or np.ptp(widths) > .20):
+      self.clear()
+      return
+
+    # Equal distance sampling avoids overweighting the near-field model knots.
+    # Bound the entire run so a gradual taper cannot move the reference indefinitely.
+    sample = float(np.median(widths[fit.x == np.floor(fit.x)]))
+    distances = (-float(left[0]), float(right[0]))
+    if (self.anchor is not None or max(self.high, sample) - min(self.low, sample) > WIDTH_LEARN_CHANGE or
+        (self.previous is not None and any(abs(d - p) > MOTION_MAX_STEP for d, p in zip(distances, self.previous, strict=True)))):
+      self.clear()
+    self.previous = distances
+    # A brief, geometrically consistent dip can pause acquisition. It cannot
+    # start a handoff, refresh an existing measurement, or earn any time.
+    if min(fit.probs) < .80 or confidence * precision < .25:
+      self.age += dt
+      if self.age > PAINT_GAP_TIME:
+        self.clear()
+      return
+    self.age = 0.
+    self.low, self.high = min(self.low, sample), max(self.high, sample)
+    weight = min(dt, DT) * confidence * precision
+    self.width = sample if self.width is None else self.width + weight / (1. + weight) * (sample - self.width)
+    self.credit = min(WIDTH_LEARN_TIME, self.credit + weight)
+
+  def correction(self, fit: BoundaryFit, dt: float, speed: float, curvature: float) -> float:
+    # Freeze the last actual measurement. Neither following one line nor
+    # using the current midpoint renews the width or its age.
+    self.sources = None
+    widths = self._widths(fit)
+    if (not self.ready or self.previous is None or self.width is None or widths is None or
+        self.age + dt > WEIGHTED_TIME or self.travel + speed * dt > WEIGHTED_DISTANCE or
+        np.max(np.abs(widths - self.width)) > SHAPE_AGREE):
+      self.clear()
+      return 0.
+    self.age += dt
+    self.travel += speed * dt
+
+    distances = (-float(fit.paint[1, 0]), float(fit.paint[2, 0]))
+    if self.anchor is None:
+      # The last measured pair and the first dropout must agree on which
+      # side is crowded. Never pick a side by breaking a tie.
+      side = int(distances[1] < distances[0])
+      if min(d[1 - side] - d[side] for d in (distances, self.previous)) <= .08:
+        self.clear()
+        return 0.
+      self.anchor = side
+    a = self.anchor
+    direction = 1 if a == 0 else -1
+    near = -direction * fit.paint[1 + a]
+    far = direction * fit.paint[2 - a]
+    paired = fit.probs[1 - a] >= .70
+    if (fit.probs[a] < (.80 if paired else SINGLE_LINE_RETAIN_PROB) or fit.ls[a] > WIDTH_LEARN_STD or
+        abs(distances[a] - self.previous[a]) > MOTION_MAX_STEP or np.ptp(near[:fit.count]) > SHAPE_AGREE or
+        np.ptp(near) > .50 or (paired and (fit.ls[1 - a] > SINGLE_LINE_STD or np.ptp(far) > SHAPE_AGREE or
+                                         abs(distances[1 - a] - self.previous[1 - a]) > MOTION_MAX_STEP))):
+      self.clear()
+      return 0.
+    self.previous = distances
+
+    # Limit the target to the nearer midpoint over the steering horizon.
+    # Any conflicting direction farther ahead silences steering immediately.
+    margin = .5 * (far - near)
+    error = float(min(np.min(margin[:fit.count]), .5 * self.width - np.max(near[:fit.count])))
+    # Count every frame until steering resumes, including partial votes.
+    self.paused += dt
+    if (np.min(widths) < MIN_LANE_WIDTH or np.max(np.abs(widths - self.width)) > WIDTH_LEARN_CHANGE or
+        np.min(margin) <= 0. or np.max(near) >= .5 * self.width or error <= .04 or np.max(margin) > .90):
+      self.votes = 0
+      self.magnitude = 0.
+    else:
+      self.votes = min(WEIGHTED_VOTES, self.votes + 1)
+    if self.paused > WEIGHTED_PAUSE:
+      self.clear()
+      return 0.
+    if self.votes < WEIGHTED_VOTES:
+      return 0.
+
+    self.paused = 0.
+    self.sources = ('painted', 'painted') if paired else (('painted', 'learnedWidth') if a == 0 else ('learnedWidth', 'painted'))
+    self.magnitude = min(self.magnitude + .25 * ENGAGE_STEP, _bounded_correction(direction * error, speed, curvature, .5))
+    return direction * self.magnitude
+
+
 class CenteringPolicy:
   def __init__(self, logger=None):
     self.normal = LanePolicy(logger)
+    self.weighted = WeightedPaintWidth()
     self.history: deque[Corridor] = deque(maxlen=EDGE_FRAMES)
     self.recent: deque[tuple[float, float, OffsetEvidence]] = deque(maxlen=SPATIAL_FRAMES)
     self.last_time: float | None = None
@@ -444,17 +575,31 @@ class CenteringPolicy:
     dt = frame_time - self.last_time if self.last_time is not None else DT
     fresh = math.isfinite(frame_time) and .5 * DT <= dt <= 1.5 * DT
     self.last_time = frame_time
-    if (self.normal.active or not lane_policy_enabled or not lateral_active or steering_pressed or blinkers_active or
+    if (not lane_policy_enabled or not lateral_active or steering_pressed or blinkers_active or
         lane_change_active or not (hybrid_enabled or edge_only_enabled) or not fresh or not math.isfinite(v_ego) or
         not MIN_CENTERING_SPEED <= v_ego <= 55. / 1.5 or not math.isfinite(e2e_curvature) or abs(e2e_curvature) * v_ego**2 > 1.5):
       self._release()
+      self.weighted.clear()
       return result
+    if not hybrid_enabled:
+      self.weighted.clear()
     try:
+      if self.normal.active:
+        self._release()
+        if hybrid_enabled and self.normal.left_source == self.normal.right_source == 'painted':
+          fit = _fit(model_output, v_ego, True, False, allow_bridge=True, allow_pair=True)
+          if fit is not None:
+            self.weighted.observe(fit, dt)
+            return result
+        self.weighted.clear()
+        return result
+
       travel = v_ego * dt
       seed = self._bridge_seed(frame_time, travel) if hybrid_enabled else None
       self.bridge = None
       self.width_travel += travel
-      fit = _fit(model_output, v_ego, hybrid_enabled, edge_only_enabled, allow_bridge=seed is not None)
+      fit = _fit(model_output, v_ego, hybrid_enabled, edge_only_enabled, allow_bridge=seed is not None or self.weighted.ready,
+                 allow_pair=self.weighted.ready)
       if fit is not None:
         # Keep qualifying live inputs in parallel. A bridge never earns history.
         current = _corridor(fit, self.active_edge is not None)
@@ -463,13 +608,19 @@ class CenteringPolicy:
         else:
           correction = self._track(current, v_ego, result, frame_time)
           if self.active_edge is not None:
+            self.weighted.clear()
             return result + correction
         if seed is not None:
+          self.weighted.clear()
           return result + self._bridge_correction(fit, seed, travel, v_ego, result)
+        if self.weighted.ready:
+          return result + self.weighted.correction(fit, dt, v_ego, result)
+        self.weighted.clear()
         return result
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, FloatingPointError, OverflowError):
       pass  # missing or malformed edge inputs cannot suppress the Normal result
     self._release()
+    self.weighted.clear()
     return result
 
   def fill_state(self, state, enabled: bool, lateral_active: bool, steering_pressed: bool) -> None:
@@ -477,7 +628,10 @@ class CenteringPolicy:
     state.edgeWidth = state.limitedWidth = state.edgeOffset = state.edgeCorrection = 0.
     if not enabled or not lateral_active or steering_pressed:
       return
-    if self.bridge is not None:
+    if self.weighted.sources is not None:
+      state.active = True
+      state.leftSource, state.rightSource = self.weighted.sources
+    elif self.bridge is not None:
       state.active = True
       state.leftSource, state.rightSource = ('painted', 'learnedWidth') if self.bridge.anchor == 0 else ('learnedWidth', 'painted')
     elif self.active_edge is not None:

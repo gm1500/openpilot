@@ -24,7 +24,17 @@ These experimental modes change desired curvature only while lateral control is 
 
 Normal can estimate width from a precise pair of painted lines over the reliable shared path, with at least 28 m of coverage. New observations refine the estimate. Once Normal is active, this estimate can bridge up to 0.30 seconds of weaker paint confidence while both live curves agree with the estimate and neither edge cuts inside them. After three seconds of strong two-line measurements, active Normal can follow a single precise painted line for up to 60 seconds or 1,500 m from the last strong measurement, whichever comes first. A single line cannot renew this estimate.
 
-Hybrid keeps a separate estimate. When the truck and the planned path both stay close to the same painted line, it checks the opposite edge and any closer paint over the reliable path up to 55 m. It compares the near, middle and far thirds. A stable fit of at least 28 m can initialize width immediately. The line-to-edge width must stay within 2.8 to 4.2 m, with a median of at least 2.9 m.
+### Hybrid after two painted lines
+
+With Hybrid enabled, a separate learner watches both painted lines while Normal is actively centering between them. It measures the median width at one-metre intervals over at least 28 m of reliable path, up to 55 m. Both lines must have at least 0.80 confidence to add evidence. Lower confidence and higher uncertainty reduce how much a frame changes the estimate and how much time it earns. Three weighted seconds are required. A consistent but weaker pair can pause learning for up to 0.30 seconds without adding evidence. A gradual width change exceeding 25 cm across the observations restarts learning.
+
+If Normal drops out and no live edge qualifies, Hybrid can use that measured width for up to 8 seconds or 150 m from the last qualifying pair, whichever comes first. The same painted line must remain on the crowded side. With one line, it must have at least 0.85 confidence and no more than 0.20 m of uncertainty. An emerging opposite line limits the target even at low confidence. An edge inside the predicted paint cancels the estimate. Only actual Normal pairs can refresh this width.
+
+Hybrid applies at most half authority after three consecutive matching frames. It stops correcting immediately if the estimated gap drops below 2.60 m, the predicted width differs from the measurement by more than 25 cm or the far path disagrees on direction. It can keep the width for up to one second during a pause, including the frames needed to resume. Loss of the tracked line, a split, a driver override or stale inputs clears the estimate. A single inferred side receives no highlight. Normal's longer single-line fallback remains separate.
+
+### Hybrid using a road edge
+
+When the truck and the planned path both stay close to the same painted line, Hybrid checks the opposite edge and any closer paint over the reliable path up to 55 m. It compares the near, middle and far thirds. A stable fit of at least 28 m can initialize width immediately. The line-to-edge width must stay within 2.8 to 4.2 m, with a median of at least 2.9 m.
 
 The early correction needs five observations at the nominal 20 Hz model rate, including four strong votes and at least two spatial measurements. Entry requires a median offset of at least 20 cm over the 8 to 20 m section ahead. This provisional correction is capped at half Hybrid authority. A single borderline paint observation can only reduce an existing correction with matching live geometry and four supporting observations. During live edge qualification, up to 0.25 seconds of width history can limit a fresh correction.
 

@@ -494,3 +494,159 @@ def test_one_line_fallback_releases_immediately_and_never_restarts_from_its_own_
   assert drive(p, data, **opts) == 0.
   assert not p.bridge_active and not state(p).active
   assert drive(p, lost_edge()) == 0. and not p.bridge_active
+
+
+def painted_pair(direction=1, width=2.8, offset=.25, prob=.90, std=.08, single=False):
+  data = perception(direction * offset, width, probability=prob, std=std)
+  data['road_edges'] = data['lane_lines'][:, [0, 3]].copy()
+  data['road_edges_stds'] = np.full_like(data['road_edges'], .8)
+  if single:
+    data['lane_lines_prob'][0, 5 if direction == 1 else 3] = .10
+  return data
+
+
+def weighted_policy(direction=1, speed=18., offset=.25):
+  p = CenteringPolicy()
+  drive(p, painted_pair(direction, offset=offset), 110, v_ego=speed)
+  assert p.normal.active and p.normal.learned_width is None
+  assert p.weighted.ready and p.weighted.width == pytest.approx(2.8)
+  return p
+
+
+def test_confidence_and_uncertainty_weight_learning_time_and_filter_gain():
+  policies = []
+  for prob, std in ((.90, .08), (.80, .08), (.90, .15)):
+    p = CenteringPolicy()
+    drive(p, painted_pair(), 40)
+    start = p.weighted.credit
+    drive(p, painted_pair(width=2.9, prob=prob, std=std))
+    policies.append((p.weighted.credit - start, p.weighted.width - 2.8))
+  assert [t for t, _ in policies] == pytest.approx([.8 * DT, .4 * DT, .4 * DT])
+  assert 0. < policies[1][1] < policies[0][1]
+  assert policies[1][1] == pytest.approx(policies[2][1])
+
+
+def test_consistent_low_confidence_can_only_pause_learning():
+  p = weighted_policy()
+  marginal = painted_pair(width=2.85, prob=.75)
+  drive(p, marginal, 3)
+  assert p.weighted.width == pytest.approx(2.8)
+  assert not p.weighted.ready
+  drive(p, painted_pair())
+  assert p.weighted.ready
+  drive(p, marginal, 7)
+  assert p.weighted.width is None
+  drive(p, painted_pair(), 20)
+  assert not p.weighted.ready
+  assert drive(p, painted_pair(single=True), 5) == 0.
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_weighted_paint_can_keep_a_live_pair_then_follow_one_line_without_learning_from_it(direction):
+  p = weighted_policy(direction)
+  pair = painted_pair(direction, width=2.68)
+  assert direction * drive(p, pair, 4) > 0.
+  assert not p.normal.active and p.weighted.sources == ('painted', 'painted')
+  data = painted_pair(direction, single=True)
+  previous = direction * drive(p, data, 5)
+  msg = state(p)
+  assert previous > 0. and msg.active
+  assert (msg.leftSource, msg.rightSource) == ('painted', 'learnedWidth')[::direction]
+  assert msg.edgeWidth == msg.limitedWidth == msg.edgeOffset == msg.edgeCorrection == 0.
+  data['lane_lines'][0, 2 if direction == 1 else 1, :, 0] -= .16 * direction
+  reduced = direction * drive(p, data)
+  assert 0. < reduced < previous
+  assert p.weighted.width == pytest.approx(2.8) and p.weighted.age == pytest.approx(.50)
+  assert p.normal.learned_width is None and not p.bridge_active
+  # A fresh Normal pair has priority and begins a new measurement series.
+  drive(p, painted_pair(direction), 20)
+  assert p.normal.active and not p.weighted.ready and p.weighted.sources is None
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_weighted_paint_cannot_choose_a_side_from_a_centered_pair(direction):
+  p = weighted_policy(direction, offset=0.)
+  drive(p, painted_pair(direction, offset=0., single=True))
+  for i in range(1, 6):
+    assert drive(p, painted_pair(direction, offset=.05 * i, single=True)) == 0.
+  assert p.weighted.width is None
+
+
+@pytest.mark.parametrize('speed,frames', [(12., 159), (30., 99)])
+def test_weighted_width_ages_out_by_time_or_distance_on_a_parallel_path(speed, frames):
+  p = weighted_policy(speed=speed)
+  data = painted_pair(single=True)
+  assert drive(p, data, frames, v_ego=speed) > 0.
+  assert drive(p, data, 2, v_ego=speed) == 0.
+  assert p.weighted.width is None and not state(p).active
+
+
+def test_weighted_width_guards_turns_and_counts_partial_recovery_toward_timeout():
+  p = weighted_policy()
+  data = painted_pair(single=True, offset=.34)
+  assert drive(p, data, 8) > .00007
+  assert -.00015 < drive(p, data, e2e_curvature=-.00015) <= -.000075
+  # A conflicting far prediction can silence steering while the anchor persists.
+  conflict = painted_pair(single=True, offset=.34)
+  conflict['plan'][0, 16, 1] = .36
+  assert drive(p, conflict) == 0. and not state(p).active
+  assert p.weighted.ready
+  assert drive(p, data, 2) == 0. and drive(p, data) > 0.
+  for _ in range(8):
+    assert drive(p, conflict) == 0.
+    assert drive(p, data, 2) == 0.
+  assert not p.weighted.ready and drive(p, data, 5) == 0.
+
+
+def test_weighted_width_cannot_learn_across_a_gradual_taper_or_from_hybrid_disabled_frames():
+  p = CenteringPolicy()
+  drive(p, painted_pair(), 120, hybrid_enabled=False)
+  assert p.weighted.width is None and p.normal.active
+  for width in np.linspace(2.8, 3.4, 100):
+    drive(p, painted_pair(width=width))
+    assert not p.weighted.ready
+  assert drive(p, painted_pair(width=3.4, single=True), 4) == 0.
+
+
+@pytest.mark.parametrize('fault', ['driver', 'signal', 'change', 'lateral', 'master', 'hybrid', 'stale', 'turn', 'weak', 'imprecise',
+                                   'swap', 'jump', 'pinch', 'edge', 'outer', 'widen', 'missing', 'nan', 'split', 'short'])
+def test_weighted_width_releases_on_interruption_or_conflict_and_cannot_rearm_from_one_line(fault):
+  p = weighted_policy()
+  data = painted_pair(single=True)
+  assert drive(p, data, 5) > 0.
+  opts = {}
+  if fault == 'stale':
+    opts['frame_time'] = p.last_time + .10
+  elif fault == 'turn':
+    data['desire_state'][0, 1] = .11
+  elif fault == 'weak':
+    data['lane_lines_prob'][0, 3] = .849
+  elif fault == 'imprecise':
+    data['lane_lines_stds'][0, 1, :, 0] = .201
+  elif fault == 'swap':
+    data['lane_lines_prob'][0, [3, 5]] = (.1, .94)
+  elif fault == 'jump':
+    data['lane_lines'][0, :, :, 0] += .11
+  elif fault == 'pinch':
+    data['lane_lines'][0, 2, 0, 0] -= .40
+  elif fault == 'edge':
+    data['road_edges'][0, 1, 9, 0] = 1.45
+  elif fault == 'outer':
+    data['lane_lines'][0, 3, 11, 0] = 1.
+  elif fault == 'widen':
+    data['lane_lines'][0, 2, :, 0] += .50
+  elif fault == 'missing':
+    del data['road_edges']
+  elif fault == 'nan':
+    data['lane_lines'][0, 2, 2, 0] = np.nan
+  elif fault == 'split':
+    data['lane_lines'][0, 2, 16, 0] += .40
+  elif fault == 'short':
+    data['plan'][0, :, 0] = np.linspace(0., 26., 33)
+  else:
+    key = {'driver': 'steering_pressed', 'change': 'lane_change_active', 'signal': 'blinkers_active',
+           'lateral': 'lateral_active', 'master': 'lane_policy_enabled', 'hybrid': 'hybrid_enabled'}[fault]
+    opts[key] = fault in ('driver', 'change', 'signal')
+  assert drive(p, data, **opts) == 0.
+  assert p.weighted.width is None and not state(p).active
+  assert drive(p, painted_pair(single=True), 10) == 0.
