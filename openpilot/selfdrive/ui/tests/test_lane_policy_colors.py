@@ -98,6 +98,19 @@ def test_hybrid_colors_apply_to_correct_polygons(ui, monkeypatch, mici):
   assert drawn[4][:3] == ((255, 255, 255) if mici else (255, 0, 0))
   assert drawn[5] == (255, 115, 0, 127)
 
+  # A brief Hybrid dropout keeps the anchor green. Only a live edge earns orange.
+  drawn.clear()
+  state.rightSource = 'learnedWidth'
+  renderer._draw_lane_lines()
+  assert drawn[1][:3] == PAINT_GREEN
+  assert drawn[2][:3] == (255, 255, 255)
+  assert all(color[:3] != STOCK_ORANGE for color in drawn)
+  drawn.clear()
+  state.rightSource = 'roadEdge'
+  renderer._draw_lane_lines()
+  assert drawn[1][:3] == PAINT_GREEN
+  assert drawn[5] == (255, 115, 0, 127)
+
   # A returning painted line should replace the orange edge on the very next frame.
   drawn.clear()
   state.rightSource = 'painted'

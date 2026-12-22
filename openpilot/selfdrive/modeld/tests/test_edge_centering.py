@@ -312,7 +312,7 @@ def test_spatial_estimate_never_promotes_itself_to_full_steering():
   assert drive(p, data) > 0. and p.confirmed
 
 
-@pytest.mark.parametrize('fault', ['taper', 'narrow', 'wide', 'split', 'crossing', 'outer_nan', 'std', 'turn', 'override', 'signal',
+@pytest.mark.parametrize('fault', ['taper', 'narrow', 'wide', 'split', 'crossing', 'outer_nan', 'invalid_std', 'turn', 'override', 'signal',
                                    'disable', 'gap', 'opposite', 'both_painted', 'bad_edge'])
 def test_fast_path_hard_vetoes_clear_early_width(fault):
   p, data = CenteringPolicy(), crowded()
@@ -330,8 +330,8 @@ def test_fast_path_hard_vetoes_clear_early_width(fault):
     data['lane_lines'][0, 3, 15, 0] = 1.85
   elif fault == 'outer_nan':
     data['lane_lines'][0, 3, 15, 0] = np.nan
-  elif fault == 'std':
-    data['road_edges_stds'][0, 1, 0, 0] = .51
+  elif fault == 'invalid_std':
+    data['road_edges_stds'][0, 1, 0, 0] = np.nan
   elif fault == 'turn':
     data['desire_state'][0, 2] = .12
   elif fault == 'override':
@@ -375,3 +375,122 @@ def test_fast_path_rejects_time_compression_and_relation_to_paint_must_persist()
   p, data = CenteringPolicy(), crowded()
   data['lane_lines'][0, 1, :, 0] = -1.5
   assert drive(p, data, 50) == 0.
+
+
+def lost_edge(direction=1):
+  data = crowded(direction)
+  data['road_edges_stds'][0, int(direction == 1), :, 0] = .51
+  return data
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_one_line_fallback_needs_active_hybrid_and_expires_even_on_a_perfectly_parallel_path(direction):
+  p, weak = CenteringPolicy(), lost_edge(direction)
+  assert drive(p, weak, 40) == 0.
+  assert drive(p, crowded(direction), SPATIAL_FRAMES - 1) == 0.
+  assert drive(p, weak) == 0. and not p.bridge_active
+  before = direction * drive(p, crowded(direction), 10)
+  measured_at = p.width_time
+  for _ in range(10):
+    result = direction * drive(p, weak)
+    assert 0. < result <= min(before, RELEASE_STEP / 2)
+    assert p.bridge_active and p.bridge.measured_at == measured_at
+    assert p.spatial_width is None and p.normal.learned_width is None
+    msg = state(p)
+    assert msg.active and (msg.leftSource, msg.rightSource) == ('painted', 'learnedWidth')[::direction]
+    assert msg.edgeWidth == msg.limitedWidth == msg.edgeOffset == msg.edgeCorrection == 0.
+    before = result
+  assert drive(p, weak) == 0. and not p.bridge_active and not state(p).active
+  assert drive(p, weak, 20) == 0.
+
+
+@pytest.mark.parametrize('speed,dt,frames', [(32., .05, 7), (12., .06, 8), (12., .03, 10)])
+def test_width_expires_on_distance_time_or_frame_count(speed, dt, frames):
+  p = CenteringPolicy()
+  assert drive(p, crowded(), 10, v_ego=speed) > 0.
+  for _ in range(frames):
+    assert drive(p, lost_edge(), v_ego=speed, frame_time=p.last_time + dt) > 0.
+  assert drive(p, lost_edge(), v_ego=speed, frame_time=p.last_time + dt) == 0.
+  assert not p.bridge_active
+
+
+def test_width_age_includes_time_before_the_edge_drop():
+  p = CenteringPolicy()
+  assert drive(p, crowded(), 10) > 0.
+  measured = p.width_time
+  marginal = crowded()
+  marginal['lane_lines_prob'][0, 3] = .72
+  assert drive(p, marginal) > 0. and p.width_time == measured
+  for _ in range(9):
+    assert drive(p, lost_edge()) > 0. and p.bridge.measured_at == measured
+  assert drive(p, lost_edge()) == 0.
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_farther_edge_yields_to_live_paint_and_measured_width_then_requalifies(direction):
+  p, data = CenteringPolicy(), crowded(direction)
+  previous = direction * drive(p, data, 10)
+  # The edge moves behind the interior marking by more than 75 cm.
+  data['road_edges'][0, int(direction == 1), :, 0] = 2.70 * direction
+  assert 0. < direction * drive(p, data) <= previous and p.bridge_active
+  learned = p.bridge.width
+  # The weak marking moves closer. It must reduce the target immediately.
+  data['lane_lines'][0, 2 if direction == 1 else 1, :, 0] = direction * 1.76
+  reduced = direction * drive(p, data)
+  assert 0. < reduced < previous and p.bridge.width == learned
+  for _ in range(SPATIAL_FRAMES - 1):
+    assert 0. < direction * drive(p, crowded(direction)) <= reduced
+    assert p.bridge_active and p.bridge.width == learned
+  assert direction * drive(p, crowded(direction)) > 0. and not p.bridge_active
+  assert state(p).rightSource == ('roadEdge' if direction == 1 else 'painted')
+
+
+def test_live_anchor_controls_fallback_and_turn_limit_remains_in_force():
+  p, data = CenteringPolicy(), lost_edge()
+  assert drive(p, crowded(), 10) > 0.
+  before = drive(p, data)
+  data['lane_lines'][0, 1, :, 0] -= .10
+  assert 0. < drive(p, data) < before
+  assert -.00016 < drive(p, data, e2e_curvature=-.00016) <= -.00008
+
+
+@pytest.mark.parametrize('fault', ['anchor', 'std', 'other_paint', 'pinch', 'drift', 'far_split', 'crossing', 'widening', 'opposite',
+                                   'edge_only', 'off', 'stale', 'turn', 'driver', 'change', 'signal', 'lateral', 'master'])
+def test_one_line_fallback_releases_immediately_and_never_restarts_from_its_own_output(fault):
+  p, data = CenteringPolicy(), lost_edge()
+  assert drive(p, crowded(), 10) > 0.
+  assert drive(p, data) > 0. and p.bridge_active
+  opts = {}
+  if fault == 'anchor':
+    data['lane_lines_prob'][0, 3] = .799
+  elif fault == 'std':
+    data['lane_lines_stds'][0, 1, :, 0] = .251
+  elif fault == 'other_paint':
+    data['lane_lines_prob'][0, 5] = .70
+  elif fault == 'pinch':
+    data['lane_lines'][0, 2, :, 0] = 1.44
+  elif fault == 'drift':
+    data['lane_lines'][0, 2, :, 0] += .16
+  elif fault == 'far_split':
+    data['lane_lines'][0, 2, 16, 0] -= .30
+  elif fault == 'crossing':
+    data['road_edges'][0, 1, 16, 0] = 1.89
+  elif fault == 'widening':
+    data['road_edges'][0, 1, :, 0] = 3.2
+  elif fault == 'opposite':
+    data = lost_edge(-1)
+  elif fault == 'edge_only':
+    data = scene(edges_only=True)
+  elif fault == 'off':
+    opts['hybrid_enabled'] = False
+  elif fault == 'stale':
+    opts['frame_time'] = p.last_time + .12
+  elif fault == 'turn':
+    data['desire_state'][0, 2] = .11
+  else:
+    key = {'driver': 'steering_pressed', 'change': 'lane_change_active', 'signal': 'blinkers_active',
+           'lateral': 'lateral_active', 'master': 'lane_policy_enabled'}[fault]
+    opts[key] = fault not in ('lateral', 'master')
+  assert drive(p, data, **opts) == 0.
+  assert not p.bridge_active and not state(p).active
+  assert drive(p, lost_edge()) == 0. and not p.bridge_active

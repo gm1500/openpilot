@@ -24,6 +24,8 @@ SPATIAL_EDGE_STD = .50  # additional evidence required from the extended fit
 SPATIAL_FRAMES = 5
 SPATIAL_GAP = .25  # s, width only, never hold a correction
 SPATIAL_GRID = np.unique(np.r_[SAMPLES, np.arange(0., 56.)])
+BRIDGE_TIME = .50     # s since the last real spatial width measurement
+BRIDGE_DISTANCE = 12.  # m, whichever expires first
 MAX_PAINT_INSET = .75  # m, larger separations can include a shoulder or a split
 HYBRID_FRAMES = round(1. / DT)
 EDGE_FRAMES = round(2. / DT)
@@ -86,8 +88,33 @@ def _spatial_width(x: np.ndarray, paint: np.ndarray, road: np.ndarray, anchor: i
   return True, float(np.median(widths)) if max(zones) - min(zones) <= .20 else None
 
 
-def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: bool, *, active: bool = False) -> Corridor | None:
-  """Qualify the full corridor and constrain it with this frame's closest paint."""
+@dataclass(frozen=True)
+class BoundaryFit:
+  anchor: int
+  edges_only: bool
+  probs: tuple[float, float]
+  ls: np.ndarray
+  es: np.ndarray
+  x: np.ndarray
+  count: int  # primary horizon within the extended fit
+  paint: np.ndarray
+  road: np.ndarray
+
+
+@dataclass(frozen=True)
+class WidthBridge:
+  anchor: int
+  width: float
+  measured_at: float
+  travel: float
+  limit: float
+  offset: float
+  # The first missed frame must show loss of support from the opposite edge.
+  frames: int = 0
+
+
+def _fit(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: bool, *, allow_bridge: bool) -> BoundaryFit | None:
+  """Align live boundaries and E2E once, including the model knots between grid points."""
   desire = output['desire_state'][0, 1:5]  # turns and lane changes
   if desire.shape != (4,) or not np.all(desire >= 0.) or not np.sum(desire) <= MAX_LANE_CHANGE_PROB:
     return None
@@ -115,7 +142,7 @@ def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_on
   if edges_only:
     if max(es) > .20:
       return None
-  elif ls[anchor] > .35 or es[other] > SPATIAL_EDGE_STD:
+  elif ls[anchor] > .35 or (es[other] > SPATIAL_EDGE_STD and not allow_bridge):
     return None
 
   px, py = plan[0, :, 0], plan[0, :, 1]
@@ -139,7 +166,7 @@ def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_on
   all_paint = np.array([np.interp(x, X, line) - path for line in lines[0, :, :, 0]])
   all_road = np.array([np.interp(x, X, edge) - path for edge in edges[0, :, :, 0]])
   count = np.searchsorted(x, end, side="right")
-  paint, road = all_paint[:, :count], all_road[:, :count]
+  paint = all_paint[:, :count]
   if not np.isfinite(all_paint).all() or not np.isfinite(all_road).all():
     return None
   # Check all four slots. A crossing or out-of-order outer line cannot be
@@ -147,6 +174,16 @@ def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_on
   if (np.any(paint[0] > paint[1]) or np.any(paint[3] < paint[2]) or
       np.any(paint[1] >= 0.) or np.any(paint[2] <= 0.)):
     return None
+  return BoundaryFit(anchor, edges_only, probs, ls, es, x, int(count), all_paint, all_road)
+
+
+def _corridor(fit: BoundaryFit, active: bool) -> Corridor | None:
+  anchor, edges_only, probs, ls, es = fit.anchor, fit.edges_only, fit.probs, fit.ls, fit.es
+  other = 1 - anchor
+  if not edges_only and es[other] > SPATIAL_EDGE_STD:
+    return None  # only a previously qualified width may bridge this observation
+  x, count, all_paint, all_road = fit.x, fit.count, fit.paint, fit.road
+  paint, road = all_paint[:, :count], all_road[:, :count]
   left, right = road
   standard = True
   if edges_only:
@@ -203,6 +240,57 @@ def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_on
   return Corridor(sources, raw_width, float(np.median(limited)), error, bool(strong), standard, evidence)
 
 
+def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: bool, *, active: bool = False) -> Corridor | None:
+  """Qualify a live corridor without granting any credit for a remembered width."""
+  fit = _fit(output, speed, hybrid, edge_only, allow_bridge=False)
+  return _corridor(fit, active) if fit is not None else None
+
+
+def _bridge_error(fit: BoundaryFit, seed: WidthBridge) -> float | None:
+  """Estimate the midpoint from one live line. The opposite predictions can only limit or veto it."""
+  a = seed.anchor
+  if fit.edges_only or fit.anchor != a or fit.probs[a] < .80 or fit.ls[a] > .25:
+    return None
+  direction = 1 if a == 0 else -1
+  near = -direction * fit.paint[1 + a]
+  edge = direction * fit.road[1 - a]
+  far = direction * fit.paint[2 - a]
+  # Require an interior marking even if its probability is too low to steer.
+  # Never use the outer road edge to grant extra room beyond that marking.
+  if (np.any(fit.paint[:-1] > fit.paint[1:]) or np.any(near > -direction * fit.road[a]) or
+      np.any(far >= edge) or not _plausible(-near, far, 2.6, 4.2, SHAPE_AGREE)):
+    return None
+  raw = near + edge
+  if (np.min(raw) < 2.8 or np.max(raw) > 4.2 or np.max(edge - near) > 1.8 or
+      np.ptp(edge) > SHAPE_AGREE or np.ptp(raw[:fit.count]) > SHAPE_AGREE):
+    return None
+  if (seed.frames == 0 and fit.es[1 - a] <= SPATIAL_EDGE_STD and
+      np.max(edge - far) <= MAX_PAINT_INSET and np.ptp(raw) <= SHAPE_AGREE):
+    return None  # confidence, separation or shape of the outer edge must explain the loss
+  width = near + far
+  if np.max(np.abs(width - seed.width)) > .25 or abs(np.median(width[:fit.count]) - seed.width) > .15:
+    return None
+  ahead = (fit.x >= 8.) & (fit.x <= 20.) & (fit.x % 1. == 0.)
+  limited = .5 * (far - near)
+  if (np.min(limited[:fit.count]) < .08 or limited[0] < .10 or np.mean(limited[ahead]) < .15 or
+      np.mean(near[ahead]) > 1.35):
+    return None
+  # Compare like horizons for continuity. The extended fit may reduce the
+  # correction further, even when the near geometry has barely changed.
+  if abs(float(np.min(limited[:fit.count])) - seed.offset) > .15:
+    return None
+  error = float(min(np.min(limited), seed.width * .5 - np.max(near)))
+  return direction * error if error > .04 else None
+
+
+def _bounded_correction(error: float, speed: float, curvature: float, authority: float) -> float:
+  limit = min(RELEASE_STEP, .12 / speed**2) * authority
+  if abs(curvature) >= TURN_THRESHOLD and curvature * error < 0.:
+    limit = min(limit, .5 * abs(curvature))
+  target = 2. * .16 * authority * max(0., abs(error) - .04) / max(25., 1.5 * speed)**2
+  return min(target, limit)
+
+
 class CenteringPolicy:
   def __init__(self, logger=None):
     self.normal = LanePolicy(logger)
@@ -219,8 +307,41 @@ class CenteringPolicy:
     self.confirmed = False
     self.recent.clear()
     self.spatial_width: float | None = None
-    self.width_time = 0.
+    self.width_time = self.width_travel = 0.
+    self.bridge: WidthBridge | None = None
     self.previous: Corridor | None = None
+
+  @property
+  def bridge_active(self) -> bool:
+    return self.bridge is not None
+
+  def _bridge_seed(self, now: float, travel: float) -> WidthBridge | None:
+    # Only an active, spatially supported Hybrid correction can start a bridge.
+    # Retain its measurement time even while live candidates are requalifying.
+    seed = self.bridge
+    if seed is None:
+      current = self.active_edge
+      if (current is None or current.edges_only or self.spatial_width is None or len(self.recent) < SPATIAL_FRAMES or
+          sum(sample.strong for _, _, sample in self.recent) < 4 or sum(sample.width is not None for _, _, sample in self.recent) < 2):
+        return None
+      anchor = current.sources.index('painted')
+      seed = WidthBridge(anchor, self.spatial_width, self.width_time, self.width_travel, abs(self.correction), abs(current.error))
+    # Allow 1 ms of camera timestamp jitter at the cutoff. A fast stream
+    # cannot earn more fallback frames than the nominal model rate.
+    if (now - seed.measured_at > BRIDGE_TIME + .001 or seed.frames >= round(BRIDGE_TIME / DT) or
+        seed.travel + travel > BRIDGE_DISTANCE):
+      return None
+    return seed
+
+  def _bridge_correction(self, fit: BoundaryFit, seed: WidthBridge, travel: float, speed: float, curvature: float) -> float:
+    error = _bridge_error(fit, seed)
+    if error is None:
+      return 0.
+    # Recompute from fresh paint at provisional authority. Never increase the
+    # previous contribution, reverse a turn, or learn from the inferred side.
+    magnitude = min(seed.limit, _bounded_correction(error, speed, curvature, .5))
+    self.bridge = WidthBridge(seed.anchor, seed.width, seed.measured_at, seed.travel + travel, magnitude, seed.offset, seed.frames + 1)
+    return math.copysign(magnitude, error)
 
   def _offset_ready(self, current: Corridor, now: float) -> bool:
     evidence = current.offset
@@ -232,7 +353,7 @@ class CenteringPolicy:
       return False
     if evidence.width is not None:
       self.spatial_width = evidence.width if self.spatial_width is None else .8 * self.spatial_width + .2 * evidence.width
-      self.width_time = now
+      self.width_time, self.width_travel = now, 0.
     if self.spatial_width is None:
       return False
     self.recent.append((now, current.limited_width, evidence))
@@ -305,14 +426,11 @@ class CenteringPolicy:
     if not self.confirmed and self.spatial_width is not None:
       # A remembered width may only restrict this frame's displacement.
       error = max(0., error - .5 * max(0., current.limited_width - self.spatial_width))
-    limit = min(RELEASE_STEP, .12 / speed**2) * authority
-    if abs(curvature) >= TURN_THRESHOLD and curvature * current.error < 0.:
-      limit = min(limit, .5 * abs(curvature))  # preserve a meaningful E2E turn
-    target = 2. * .16 * authority * max(0., error - .04) / max(25., 1.5 * speed)**2
+    limit = _bounded_correction(math.copysign(error, current.error), speed, curvature, authority)
     step = ENGAGE_STEP * (.25 if not self.confirmed else .5)
     if not self.confirmed and current.offset is not None and not current.offset.precise:
       limit = min(limit, .5 * abs(self.correction))
-    magnitude = min(target, limit, abs(self.correction) + step)
+    magnitude = min(limit, abs(self.correction) + step)
     self.correction = math.copysign(magnitude, current.error)
     self.active_edge = current if magnitude > 0. else None
     return self.correction
@@ -323,7 +441,8 @@ class CenteringPolicy:
     result = self.normal.update(model_output, e2e_curvature, v_ego, blinkers_active=blinkers_active,
                                 lane_policy_enabled=lane_policy_enabled, lateral_active=lateral_active,
                                 steering_pressed=steering_pressed, frame_time=frame_time, lane_change_active=lane_change_active)
-    fresh = math.isfinite(frame_time) and (self.last_time is None or .5 * DT <= frame_time - self.last_time <= 1.5 * DT)
+    dt = frame_time - self.last_time if self.last_time is not None else DT
+    fresh = math.isfinite(frame_time) and .5 * DT <= dt <= 1.5 * DT
     self.last_time = frame_time
     if (self.normal.active or not lane_policy_enabled or not lateral_active or steering_pressed or blinkers_active or
         lane_change_active or not (hybrid_enabled or edge_only_enabled) or not fresh or not math.isfinite(v_ego) or
@@ -331,9 +450,23 @@ class CenteringPolicy:
       self._release()
       return result
     try:
-      current = candidate(model_output, v_ego, hybrid_enabled, edge_only_enabled, active=self.active_edge is not None)
-      if current is not None:
-        return result + self._track(current, v_ego, result, frame_time)
+      travel = v_ego * dt
+      seed = self._bridge_seed(frame_time, travel) if hybrid_enabled else None
+      self.bridge = None
+      self.width_travel += travel
+      fit = _fit(model_output, v_ego, hybrid_enabled, edge_only_enabled, allow_bridge=seed is not None)
+      if fit is not None:
+        # Keep qualifying live inputs in parallel. A bridge never earns history.
+        current = _corridor(fit, self.active_edge is not None)
+        if current is None:
+          self._release()
+        else:
+          correction = self._track(current, v_ego, result, frame_time)
+          if self.active_edge is not None:
+            return result + correction
+        if seed is not None:
+          return result + self._bridge_correction(fit, seed, travel, v_ego, result)
+        return result
     except (KeyError, IndexError, TypeError, AttributeError, ValueError, FloatingPointError, OverflowError):
       pass  # missing or malformed edge inputs cannot suppress the Normal result
     self._release()
@@ -342,7 +475,12 @@ class CenteringPolicy:
   def fill_state(self, state, enabled: bool, lateral_active: bool, steering_pressed: bool) -> None:
     self.normal.fill_state(state, enabled, lateral_active, steering_pressed)
     state.edgeWidth = state.limitedWidth = state.edgeOffset = state.edgeCorrection = 0.
-    if self.active_edge is not None and enabled and lateral_active and not steering_pressed:
+    if not enabled or not lateral_active or steering_pressed:
+      return
+    if self.bridge is not None:
+      state.active = True
+      state.leftSource, state.rightSource = ('painted', 'learnedWidth') if self.bridge.anchor == 0 else ('learnedWidth', 'painted')
+    elif self.active_edge is not None:
       state.active = True
       state.leftSource, state.rightSource = self.active_edge.sources
       state.edgeWidth = self.active_edge.width
