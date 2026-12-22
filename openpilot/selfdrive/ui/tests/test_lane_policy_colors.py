@@ -98,8 +98,32 @@ def test_hybrid_colors_apply_to_correct_polygons(ui, monkeypatch, mici):
   assert drawn[4][:3] == ((255, 255, 255) if mici else (255, 0, 0))
   assert drawn[5] == (255, 115, 0, 127)
 
+  # A returning painted line should replace the orange edge on the very next frame.
+  drawn.clear()
+  state.rightSource = 'painted'
+  renderer._draw_lane_lines()
+  assert drawn[1][:3] == drawn[2][:3] == (128, 216, 166)
+  assert all(color[:3] != STOCK_ORANGE for color in drawn)
+
   drawn.clear()
   state.leftSource = 'roadEdge'
+  renderer._draw_lane_lines()
+  assert drawn[1][:3] == (255, 255, 255)
+  assert drawn[2][:3] == PAINT_GREEN
+  assert drawn[4] == (255, 115, 0, 127)
+  assert drawn[5][:3] != STOCK_ORANGE
+
+  # A learned width has no qualified line or edge to highlight on that side.
+  drawn.clear()
+  state.leftSource = 'learnedWidth'
+  renderer._lane_line_probs[1] = .1
+  renderer._draw_lane_lines()
+  assert drawn[1][:3] == (255, 255, 255)
+  assert drawn[2][:3] == PAINT_GREEN
+  assert drawn[4][:3] == ((255, 255, 255) if mici else (255, 0, 0))
+
+  drawn.clear()
+  state.leftSource = state.rightSource = 'roadEdge'
   renderer._draw_lane_lines()
   assert drawn[4:] == [(255, 115, 0, 127)] * 2
   assert all(color[:3] == (255, 255, 255) for color in drawn[:4])

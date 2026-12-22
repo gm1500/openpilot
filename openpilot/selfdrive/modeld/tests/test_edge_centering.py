@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 
-from openpilot.selfdrive.modeld.edge_centering import EDGE_FRAMES, HYBRID_FRAMES, CenteringPolicy
+from openpilot.selfdrive.modeld.edge_centering import EDGE_FRAMES, HYBRID_FRAMES, SPATIAL_FRAMES, CenteringPolicy
 from openpilot.selfdrive.modeld.lane_policy import DT, ENGAGE_STEP, RELEASE_STEP, LanePolicy
 from openpilot.selfdrive.modeld.tests.test_lane_policy import perception
 
@@ -246,3 +246,132 @@ def test_edge_only_hands_off_to_hybrid_then_normal_without_inheriting_authority(
   assert drive(p, data, 20) > 0.
   assert state(p).leftSource == state(p).rightSource == 'painted'
   assert not p.history
+
+
+def crowded(direction=1):
+  data = scene(direction)
+  data['lane_lines'][0, 1 if direction == 1 else 2, :, 0] = -direction * 1.10
+  data['road_edges_stds'][0, 1 if direction == 1 else 0, :, 0] = .42
+  return data
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_spatial_width_initializes_immediately_and_refines_without_cross_feeding_normal(direction):
+  p, data = CenteringPolicy(), crowded(direction)
+  assert drive(p, data) == 0.
+  assert p.spatial_width == pytest.approx(3.0)
+  assert p.normal.learned_width is None and p.normal.spatial_width is None
+  assert not state(p).active
+  assert drive(p, data, SPATIAL_FRAMES - 2) == 0.
+  assert 0. < direction * drive(p, data) <= ENGAGE_STEP / 4
+  assert not p.confirmed
+  initial = direction * drive(p, data, 20)
+  assert 0. < initial <= RELEASE_STEP / 2
+  assert not p.confirmed
+  msg = state(p)
+  assert (msg.leftSource, msg.rightSource) == ('painted', 'roadEdge')[::direction]
+  assert msg.limitedWidth == pytest.approx(3.0)
+  assert msg.edgeWidth == pytest.approx(3.3)
+  assert msg.edgeOffset == pytest.approx(.4 * direction)
+  # Emerging low-probability paint restricts the current steering target immediately.
+  i = 2 if direction == 1 else 1
+  data['lane_lines'][0, i, :, 0] = direction * 1.76
+  data['lane_lines_prob'][0, 2 * i + 1] = .01
+  assert 0. < direction * drive(p, data) < initial
+  assert state(p).edgeOffset == pytest.approx(.33 * direction)
+  assert 2.86 < p.spatial_width < 3.0
+  data['lane_lines'][0, i, :, 0] = direction * 1.05
+  assert drive(p, data) == 0.
+  assert not state(p).active and not p.recent and p.spatial_width is None
+
+
+def test_borderline_measurement_needs_four_recent_votes_and_can_only_reduce_correction():
+  p, data = CenteringPolicy(), crowded()
+  data['lane_lines_stds'][0, 1, :, 0] = .32
+  assert drive(p, data, 30) == 0. and p.spatial_width is None
+  assert drive(p, crowded(), SPATIAL_FRAMES - 1) == 0.
+  assert drive(p, data) == 0.  # cannot acquire with a weak current observation
+  before = drive(p, crowded(), 10)
+  assert 0. < drive(p, data) <= before / 2
+  assert drive(p, data) == 0.
+  assert not state(p).active and p.spatial_width is not None
+  assert drive(p, crowded()) == 0.  # missing votes cannot be skipped
+  assert drive(p, data, 6) == 0. and p.spatial_width is None
+
+
+def test_spatial_estimate_never_promotes_itself_to_full_steering():
+  p, data = CenteringPolicy(), crowded()
+  data['road_edges'][0, 1, :, 0] = 1.85  # 2.95 m width, below the full-authority floor
+  assert 0. < drive(p, data, 60) <= RELEASE_STEP / 2
+  assert not p.confirmed
+  data['road_edges_stds'][0, 1, :, 0] = .2
+  assert 0. < drive(p, data, 60) <= RELEASE_STEP / 2
+  assert not p.confirmed
+  data['road_edges'][0, 1, :, 0] = 2.
+  assert drive(p, data, HYBRID_FRAMES - 1) > 0. and not p.confirmed
+  assert drive(p, data) > 0. and p.confirmed
+
+
+@pytest.mark.parametrize('fault', ['taper', 'narrow', 'wide', 'split', 'crossing', 'outer_nan', 'std', 'turn', 'override', 'signal',
+                                   'disable', 'gap', 'opposite', 'both_painted', 'bad_edge'])
+def test_fast_path_hard_vetoes_clear_early_width(fault):
+  p, data = CenteringPolicy(), crowded()
+  assert drive(p, data, 10) > 0.
+  opts = {}
+  if fault == 'taper':
+    data['lane_lines'][0, 2, 15:, 0] = 1.50
+  elif fault == 'narrow':
+    data['road_edges'][0, 1, :, 0] = 1.69
+  elif fault == 'wide':
+    data['road_edges'][0, 1, :, 0] = 3.4
+  elif fault == 'split':
+    data['road_edges'][0, 1, 16, 0] += .5
+  elif fault == 'crossing':
+    data['lane_lines'][0, 3, 15, 0] = 1.85
+  elif fault == 'outer_nan':
+    data['lane_lines'][0, 3, 15, 0] = np.nan
+  elif fault == 'std':
+    data['road_edges_stds'][0, 1, 0, 0] = .51
+  elif fault == 'turn':
+    data['desire_state'][0, 2] = .12
+  elif fault == 'override':
+    opts['steering_pressed'] = True
+  elif fault == 'signal':
+    opts['blinkers_active'] = True
+  elif fault == 'disable':
+    opts['hybrid_enabled'] = False
+  elif fault == 'gap':
+    opts['frame_time'] = p.last_time + .15
+  elif fault == 'opposite':
+    data = crowded(-1)
+  elif fault == 'both_painted':
+    data['lane_lines_prob'][0, 5] = .90
+  elif fault == 'bad_edge':
+    data['road_edges'][0, 0, 15, 0] = -1.
+  assert drive(p, data, **opts) == 0.
+  assert not state(p).active and state(p).edgeCorrection == 0.
+  if fault == 'opposite':
+    assert len(p.recent) == 1
+  else:
+    assert p.spatial_width is None and not p.recent
+  assert drive(p, crowded(), SPATIAL_FRAMES - 1) == 0.
+
+
+def test_spatial_fit_uses_only_the_reliable_horizon_and_cannot_seed_from_a_short_plan():
+  p, data = CenteringPolicy(), crowded()
+  data['road_edges'][0, 1, 16, 0] += 2.  # 48 m, beyond this plan's reliable horizon
+  data['plan_stds'][0, 12:, 1] = .60
+  assert drive(p, data, SPATIAL_FRAMES) > 0.
+  data['plan'][0, :, 0] = np.linspace(0., 26., 33)
+  data['plan_stds'][0, :, 1] = .10
+  assert drive(p, data, 6) == 0. and p.spatial_width is None
+  assert drive(p, data, 50) == 0.
+
+
+def test_fast_path_rejects_time_compression_and_relation_to_paint_must_persist():
+  p = CenteringPolicy()
+  for i in range(35):
+    assert drive(p, crowded(), frame_time=i * .027) == 0.
+  p, data = CenteringPolicy(), crowded()
+  data['lane_lines'][0, 1, :, 0] = -1.5
+  assert drive(p, data, 50) == 0.

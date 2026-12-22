@@ -254,6 +254,87 @@ def test_one_line_requires_a_precise_completed_width_learning_window(frames, std
   assert not policy.active
 
 
+def test_spatial_paint_width_starts_at_equal_distance_median_then_refines_without_crediting_extra_time():
+  policy, data = LanePolicy(), perception(width=3.)
+  # 100 m of reliable path, tapering 20 cm. Raw lane knots are nonuniform.
+  x = np.asarray(ModelConstants.X_IDXS)
+  data['lane_lines'][0, 2, :, 0] += .002 * x
+  assert step(policy, data) == 0.
+  assert policy.spatial_width == pytest.approx(3.1)
+  assert policy.width_time == pytest.approx(DT)
+  assert policy.learned_width < policy.spatial_width
+  assert not policy.active
+  step(policy, perception(width=3.), frames=10)
+  assert 3. < policy.spatial_width < 3.1
+  assert policy.width_time == pytest.approx(11 * DT)
+  step(policy, perception(width=3.), frames=60)
+  assert policy.spatial_width is None and policy.width_time == 3.
+
+
+def test_spatial_width_checks_near_and_far_paint_and_ignores_an_uncertain_tail():
+  policy, data = LanePolicy(), perception()
+  data['lane_lines'][0, 2, np.asarray(ModelConstants.X_IDXS) > 80., 0] += .8
+  step(policy, data)
+  assert policy.spatial_width is None
+  data['plan_stds'][0, 23:, 1] = .6
+  step(policy, data)
+  assert policy.spatial_width == pytest.approx(3.6)
+  data['lane_lines'][0, 2, 0, 0] -= .5
+  policy.reset()
+  step(policy, data)
+  assert policy.spatial_width is None
+
+
+@pytest.mark.parametrize('side', [3, 5])
+def test_recent_spatial_width_keeps_a_live_pair_only_for_a_short_confidence_dip(side):
+  policy, data = LanePolicy(), perception()
+  step(policy, data, frames=20)
+  assert policy.active and policy.width_time == pytest.approx(1.)
+  data['lane_lines_prob'][0, side] = .55
+  data['lane_lines'][0, side // 2, :, 0] += .1 if side == 3 else -.1
+  data['road_edges'] = data['lane_lines'][:, [0, 3]]
+  assert step(policy, data, frames=6) > 0.
+  assert policy.left_source == policy.right_source == 'painted'
+  assert policy.last_center_offset == pytest.approx(.30 if side == 3 else .20)
+  assert policy.spatial_width == pytest.approx(3.6)
+  assert policy.width_time == pytest.approx(1.) and policy.width_age == pytest.approx(.30)
+  assert step(policy, data) == 0.
+  assert not policy.active and policy.spatial_width is None
+
+
+@pytest.mark.parametrize('bad', ['width', 'edge', 'missing', 'invalid', 'anchor', 'uncertain', 'split', 'turn', 'inactive', 'cold', 'stale'])
+def test_provisional_width_cannot_replace_current_boundaries_or_bypass_arming(bad):
+  policy, data = LanePolicy(), perception()
+  step(policy, data, frames=5 if bad == 'cold' else 20)
+  assert policy.spatial_width is not None
+  data['road_edges'] = data['lane_lines'][:, [0, 3]]
+  data['lane_lines_prob'][0, 5] = .55
+  opts = {}
+  if bad == 'width':
+    data['lane_lines'][0, 2, :, 0] += .3
+  elif bad == 'edge':
+    data['road_edges'][0, 1, 5, 0] = 1.8
+  elif bad == 'missing':
+    del data['road_edges']
+  elif bad == 'invalid':
+    data['road_edges'][0, 1, 8, 0] = np.nan
+  elif bad == 'anchor':
+    data['lane_lines_prob'][0, 3] = .91
+  elif bad == 'uncertain':
+    data['lane_lines_stds'][0, 2, 0, 0] = .21
+  elif bad == 'split':
+    data['lane_lines'][0, 2, np.asarray(ModelConstants.X_IDXS) > 80., 0] += .8
+  elif bad == 'turn':
+    data['desire_state'][0, 1] = .3
+  elif bad == 'inactive':
+    opts['lateral_active'] = False
+  elif bad == 'stale':
+    policy.geometry_time = 1.
+    opts['frame_time'] = 1.10
+  assert step(policy, data, **opts) == 0.
+  assert not policy.active and policy.spatial_width is None
+
+
 @pytest.mark.parametrize('speed,frames', [(20., 1201), (40., 751)])
 def test_one_line_width_memory_expires_by_time_or_distance(speed, frames):
   policy, data = LanePolicy(), perception()

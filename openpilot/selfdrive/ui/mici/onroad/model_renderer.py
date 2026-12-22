@@ -227,6 +227,8 @@ class ModelRenderer(BaseModelRenderer):
   def _draw_lane_lines(self):
     """Keep high-torque warnings above lane-centering colors."""
     colors, edge_colors = lane_policy_colors(ui_state, time.monotonic())
+    # During centering, engagement green must not imply that inferred or unused boundaries qualified.
+    unselected = (255, 255, 255) if PAINT_GREEN in colors or any(edge_colors) else None
     offset = self._draw_offset()
 
     for i, lane_line in enumerate(self._lane_lines):
@@ -234,9 +236,7 @@ class ModelRenderer(BaseModelRenderer):
         continue
 
       adjacent = i in (1, 2)
-      # Don't apply Mici's engaged green to paint beside a selected road edge.
-      paint = (255, 255, 255) if adjacent and edge_colors[i - 1] else colors[i]
-      color = self._get_ll_color(float(self._lane_line_probs[i]), adjacent, i in (0, 1), paint)
+      color = self._get_ll_color(float(self._lane_line_probs[i]), adjacent, i in (0, 1), colors[i] or unselected)
       self._draw_overlay(lane_line.projected_points + offset, color)
 
     for i, road_edge in enumerate(self._road_edges):
@@ -244,8 +244,7 @@ class ModelRenderer(BaseModelRenderer):
         continue
 
       adjacent = edge_colors[i] is not None or self._lane_line_probs[i + 1] < 0.25
-      paint = (255, 255, 255) if colors[i + 1] == PAINT_GREEN else edge_colors[i]
-      color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), adjacent, i == 0, paint)
+      color = self._get_ll_color(float(1.0 - self._road_edge_stds[i]), adjacent, i == 0, edge_colors[i] or unselected)
       self._draw_overlay(road_edge.projected_points + offset, color)
 
   def _draw_path(self):

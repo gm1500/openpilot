@@ -35,6 +35,8 @@ WIDTH_LEARN_GAP = 0.75                      # s pause allowed; missing frames ea
 WIDTH_LEARN_STD = 0.20                      # m; average only stable, high-probability paired paint
 WIDTH_LEARN_SPREAD = 0.35                   # m across the fitted horizon
 WIDTH_LEARN_CHANGE = 0.25                   # m; new geometry must relearn the width
+SPATIAL_MIN_HORIZON = 28.0                  # m; include the near field and at least 20 m beyond the fit start
+SPATIAL_MAX_WIDTH = 4.2                     # m; a wide road cannot establish a provisional lane
 WIDTH_MEMORY_TIME = 60.0                    # s without a strong two-line refresh
 WIDTH_MEMORY_DISTANCE = 1500.0              # m without a strong two-line refresh
 SINGLE_LINE_PROB = 0.92
@@ -118,6 +120,39 @@ def lane_width(left: np.ndarray, right: np.ndarray, fit: np.ndarray, *, retainin
     valid |= (NARROW_RETAIN_MEDIAN <= median <= MAX_LANE_WIDTH and low >= NARROW_RETAIN_LOW and
               high <= MAX_LANE_WIDTH - MIN_WIDTH_MARGIN and high - low <= narrow_spread)
   return float(median), bool(valid)
+
+
+def spatial_paint_width(x: np.ndarray, left: np.ndarray, right: np.ndarray, position: np.ndarray,
+                        path_std: np.ndarray | None, *, reference: float | None = None, edges: np.ndarray | None = None) -> float | None:
+  """Measure a single painted pair over the continuous, reliable part of the plan."""
+  px, py = position[:, 0], position[:, 1]
+  if (path_std is None or not np.isfinite(path_std).all() or np.any(path_std < 0.) or path_std[0] > .5 or
+      not np.isfinite(position[:, :2]).all() or abs(px[0]) > .05 or np.any(np.diff(px) <= 0.)):
+    return None
+  uncertain = np.flatnonzero(path_std > .5)
+  end = min(x[-1], px[uncertain[0] - 1] if uncertain.size else px[-1])
+  if end < SPATIAL_MIN_HORIZON:
+    return None
+
+  # Test every breakpoint of the piecewise-linear curves. Weight the median by
+  # distance, since the native lane samples are clustered near the car.
+  stations = np.concatenate((x[x < end], px[(px > 0.) & (px < end)], [end]))
+  path = np.interp(stations, px, py)
+  l, r = np.interp(stations, x, left), np.interp(stations, x, right)
+  widths = r - l
+  if not (np.all(l < path) and np.all(path < r) and np.min(widths) >= MIN_LANE_WIDTH + MIN_WIDTH_MARGIN and
+          np.max(widths) <= SPATIAL_MAX_WIDTH and max(np.ptp(widths), np.ptp(path - l), np.ptp(r - path)) <= WIDTH_LEARN_SPREAD):
+    return None
+  if reference is not None:
+    # While bridging, require live agreement at every station. An edge may
+    # veto a painted pair but cannot contribute to its width estimate.
+    if (end < min(WIDTH_FIT_END, px[-1]) or not isinstance(edges, np.ndarray) or edges.shape != (1, 2, len(x), 2) or
+        np.max(np.abs(widths - reference)) > WIDTH_LEARN_CHANGE):
+      return None
+    a, b = (np.interp(stations, x, y) for y in edges[0, :, :, 0])
+    if not (np.isfinite(a).all() and np.isfinite(b).all() and np.all(a <= l) and np.all(r <= b)):
+      return None
+  return float(np.median(np.interp(np.arange(0., end + 1e-6), x, right - left)))
 
 
 def anchor_gain(x: np.ndarray | float) -> np.ndarray | float:
@@ -267,6 +302,7 @@ class LanePolicy:
     self.last_turn_sign = self.last_curve_sign = 0
     self.turn_release = 0.0
     self.learned_width = None
+    self.spatial_width: float | None = None
     self.width_time = self.width_age = self.width_travel = self.gap_time = 0.0
     self.arm_gap = self.width_gap = 0.0
     self.line_age = [math.inf, math.inf]
@@ -328,7 +364,7 @@ class LanePolicy:
     return (abs(offset) <= ARM_MAX_OFFSET and abs(speed * heading) <= ARM_MAX_LAT_RATE and
             (self.last_center_offset is None or abs(offset - self.last_center_offset) <= MOTION_MAX_STEP))
 
-  def _centerline(self, output: dict[str, np.ndarray], x: np.ndarray, speed: float = 0.) -> tuple[np.ndarray | None, bool, bool]:
+  def _centerline(self, output: dict[str, np.ndarray], x: np.ndarray, speed: float, spatial_allowed: bool) -> tuple[np.ndarray | None, bool, bool]:
     """Return the center, corroborated pair status and strong-paint status."""
     left, right = output['lane_lines'][0, 1:3, :, 0].astype(np.float64)
     left_prob, right_prob = inner_probs(output)
@@ -368,6 +404,9 @@ class LanePolicy:
         self.line_age[side] = 0.0
     self.width_age += self.geometry_dt
     self.width_travel += max(0., speed) * self.geometry_dt
+    spatial_allowed &= 0. <= left_prob <= 1. and 0. <= right_prob <= 1.
+    if not spatial_allowed or self.width_age > PAINT_GAP_TIME:
+      self.spatial_width = None
     center, arm_pair, strong = None, False, False
     if valid_left and valid_right:
       strong = min(left_prob, right_prob) >= STRONG_LINE_PROB
@@ -438,12 +477,23 @@ class LanePolicy:
         if not margin_arm and not width_gap and width_geometry and width_confident and consistent_pair:
           if self.learned_width is None or abs(width - self.learned_width) > WIDTH_LEARN_CHANGE:
             self.learned_width, self.width_time = width, 0.0
+            self.spatial_width = None
           alpha = self.geometry_dt / (1.0 + self.geometry_dt)
           self.learned_width += alpha * (width - self.learned_width)
           self.width_time = min(WIDTH_LEARN_TIME, self.width_time + self.geometry_dt)
+          # Keep early evidence separate from the long-term single-line and narrow-lane exceptions.
+          if spatial_allowed and self.width_time < WIDTH_LEARN_TIME and self.geometry_consensus != 'path':
+            if self.spatial_width is None or abs(width - self.spatial_width) > WIDTH_LEARN_CHANGE:
+              self.spatial_width = spatial_paint_width(x, left, right, position, path_std)
+            else:
+              self.spatial_width += alpha * (width - self.spatial_width)
+          else:
+            self.spatial_width = None
           self.width_age = self.width_travel = 0.0
           self.width_gap = 0.0
         else:
+          if not corroborated or (self.spatial_width is not None and abs(width - self.spatial_width) > WIDTH_LEARN_CHANGE):
+            self.spatial_width = None
           self.width_gap += self.geometry_dt
           if self.width_gap > WIDTH_LEARN_GAP and self.width_time < WIDTH_LEARN_TIME:
             self.width_time = 0.0
@@ -452,6 +502,14 @@ class LanePolicy:
         self.gap_time = 0.0
       else:
         return None, False, False  # two visible lines disagree; memory must not conceal a split
+    elif (self.active and self.spatial_width is not None and corroborated and
+          min(left_prob, right_prob) >= PAINT_GAP_PROB and max(left_prob, right_prob) >= SINGLE_LINE_PROB and
+          near_stds[int(right_prob > left_prob)] <= SINGLE_LINE_STD):
+      # Bridge only a confidence dip using both current painted curves.
+      if spatial_paint_width(x, left, right, position, path_std, reference=self.spatial_width, edges=output.get('road_edges')) is not None:
+        center = .5 * (left + right)
+        self.left_source = self.right_source = 'painted'
+        self.gap_time = self.width_age  # the bridge never refreshes either estimate
     elif (self.active and self.learned_width is not None and self.width_time >= WIDTH_LEARN_TIME and
           self.width_age <= WIDTH_MEMORY_TIME and self.width_travel <= WIDTH_MEMORY_DISTANCE):
       probabilities = (left_prob, right_prob)
@@ -615,7 +673,9 @@ class LanePolicy:
       if lane_change_prob > MAX_LANE_CHANGE_PROB:
         return self._fallback(e2e_curvature, "stock-e2e fallback: lane-change intent")
       x = np.asarray(ModelConstants.X_IDXS, dtype=np.float64)
-      center, arm_pair, strong = self._centerline(model_output, x, v_ego)
+      spatial_allowed = (lateral_active and .5 * DT <= self.geometry_dt <= 1.5 * DT and abs(e2e_curvature) * v_ego ** 2 < 1.5 and
+                         np.all(desire[1:5] >= 0.) and np.sum(desire[1:5]) <= MAX_LANE_CHANGE_PROB)
+      center, arm_pair, strong = self._centerline(model_output, x, v_ego, spatial_allowed)
       if center is None:
         return self._fallback(e2e_curvature, "stock-e2e fallback: lane geometry or confidence")
       if not self.active:
