@@ -35,6 +35,10 @@ WEIGHTED_VOTES = 3
 MAX_PAINT_INSET = .75  # m, larger separations can include a shoulder or a split
 HYBRID_FRAMES = round(1. / DT)
 EDGE_FRAMES = round(2. / DT)
+WIDTH_DIP_TIME = .20  # s, only for provisional Hybrid with a fresh spatial fit
+WIDTH_DIP_FRAMES = round(WIDTH_DIP_TIME / DT)
+RECOVERY_FRAMES = round(.20 / DT)
+HYBRID_WINDOW = HYBRID_FRAMES + 2 * WIDTH_DIP_FRAMES
 
 
 @dataclass(frozen=True)
@@ -56,6 +60,7 @@ class Corridor:
   strong: bool
   standard: bool = True
   offset: OffsetEvidence | None = None
+  stable_hybrid: bool = False
 
   @property
   def edges_only(self) -> bool:
@@ -244,7 +249,12 @@ def _corridor(fit: BoundaryFit, active: bool) -> Corridor | None:
         evidence = OffsetEvidence(measurement if support else None, offset, at_car - offset, support and distance < 1.30 and at_car >= .15, precise)
   if not standard and evidence is None:
     return None
-  return Corridor(sources, raw_width, float(np.median(limited)), error, bool(strong), standard, evidence)
+  # Only a fresh, precise one-line fit can contribute to width-dip recovery.
+  # Check every knot, including the nearer marking even if its confidence is low.
+  stable = (evidence is not None and evidence.strong and evidence.width is not None and
+            probs[anchor] >= SINGLE_LINE_RETAIN_PROB and ls[anchor] <= WIDTH_LEARN_STD and es[other] <= MAX_EDGE_STD and
+            np.min(width) >= 2.90 and np.min(limited) >= 2.80)
+  return Corridor(sources, raw_width, float(np.median(limited)), error, bool(strong), standard, evidence, bool(stable))
 
 
 def candidate(output: dict[str, np.ndarray], speed: float, hybrid: bool, edge_only: bool, *, active: bool = False) -> Corridor | None:
@@ -426,12 +436,18 @@ class CenteringPolicy:
     self.normal = LanePolicy(logger)
     self.weighted = WeightedPaintWidth()
     self.history: deque[Corridor] = deque(maxlen=EDGE_FRAMES)
+    self.hybrid_window: deque[tuple[float, Corridor]] = deque(maxlen=HYBRID_WINDOW)
     self.recent: deque[tuple[float, float, OffsetEvidence]] = deque(maxlen=SPATIAL_FRAMES)
     self.last_time: float | None = None
     self._release()
 
   def _release(self) -> None:
     self.history.clear()
+    self.hybrid_window.clear()
+    self.continuous = False
+    self.base_magnitude = 0.
+    self.recovery_start = 0.
+    self.recovery_frames = 0
     self.started_at = 0.
     self.active_edge: Corridor | None = None
     self.correction = 0.
@@ -456,7 +472,7 @@ class CenteringPolicy:
           sum(sample.strong for _, _, sample in self.recent) < 4 or sum(sample.width is not None for _, _, sample in self.recent) < 2):
         return None
       anchor = current.sources.index('painted')
-      seed = WidthBridge(anchor, self.spatial_width, self.width_time, self.width_travel, abs(self.correction), abs(current.error))
+      seed = WidthBridge(anchor, self.spatial_width, self.width_time, self.width_travel, self.base_magnitude, abs(current.error))
     # Allow 1 ms of camera timestamp jitter at the cutoff. A fast stream
     # cannot earn more fallback frames than the nominal model rate.
     if (now - seed.measured_at > BRIDGE_TIME + .001 or seed.frames >= round(BRIDGE_TIME / DT) or
@@ -526,16 +542,45 @@ class CenteringPolicy:
     trim = 0 if current.edges_only else frames // 10
     if (widths[-1 - trim] - widths[trim] > SHAPE_AGREE or limited[-1 - trim] - limited[trim] > .30 or
         abs(current.width - widths[frames // 2]) > .25 or abs(current.limited_width - limited[frames // 2]) > .25 or
-        (self.confirmed and strong_count < frames // 2)):
+        (self.continuous and strong_count < frames // 2)):
       # During acquisition slide the window forward. An active correction
       # that loses support must requalify from scratch.
-      if self.confirmed:
+      if self.continuous:
         self.history.clear()
       return False
-    if not self.confirmed and (strong_count < .75 * frames or not all(self.history[-i].strong for i in range(1, 5))):
+    if not self.continuous and (strong_count < .75 * frames or not all(self.history[-i].strong for i in range(1, 5))):
       return False
 
     return True
+
+  def _can_recover(self, current: Corridor, now: float, provisional: bool) -> bool:
+    """Count good observations across brief width dips only during live provisional support."""
+    window = self.hybrid_window
+    if not provisional or not current.stable_hybrid or (current.standard and not self.history):
+      window.clear()
+      return False
+    while window and now - window[0][0] > (HYBRID_WINDOW - 1) * DT + .005:
+      window.popleft()
+    if not current.standard or (window and not window[-1][1].standard):
+      # Limit the gap in both camera time and frames. Neither a slow nor
+      # a fast stream should extend it. Allow one interval for the return.
+      last = next(((i, t) for i, (t, c) in enumerate(reversed(window)) if c.standard), None)
+      extra = int(current.standard)
+      if last is None or last[0] + 1 > WIDTH_DIP_FRAMES + extra or now - last[1] > WIDTH_DIP_TIME + extra * DT + .005:
+        window.clear()
+        if not current.standard:
+          return False
+    window.append((now, current))
+    # Only supplement the normal confirmation process while rebuilding its history.
+    if not current.standard or len(self.history) >= HYBRID_FRAMES or len(window) < HYBRID_FRAMES:
+      return False
+    valid = [(t, c.width) for t, c in window if c.standard]
+    if len(valid) < HYBRID_FRAMES or now - valid[-HYBRID_FRAMES][0] < (HYBRID_FRAMES - 1) * DT - .005:
+      return False
+    widths = [width for _, width in valid]
+    limited = [c.limited_width for _, c in window]
+    return (max(widths) - min(widths) <= SHAPE_AGREE and max(limited) - min(limited) <= .30 and
+            abs(current.width - median(widths)) <= .25 and abs(current.limited_width - median(limited)) <= .25)
 
   def _track(self, current: Corridor, speed: float, curvature: float, now: float) -> float:
     prev = self.previous
@@ -543,25 +588,44 @@ class CenteringPolicy:
                              abs(prev.error - current.error) > .15 or abs(prev.limited_width - current.limited_width) > .25):
       self._release()
     self.previous = current
-    self.confirmed = self._confirmed(current, now)
+    self.continuous = self._confirmed(current, now)
     provisional = self._offset_ready(current, now) if not current.edges_only else False
-    if not self.confirmed and not provisional:
+    if self._can_recover(current, now, provisional):
+      if not self.recovery_frames:
+        self.recovery_start = now
+      if now - self.recovery_start >= self.recovery_frames * DT - .005:
+        self.recovery_frames = min(self.recovery_frames + 1, RECOVERY_FRAMES)
+    else:
+      self.recovery_frames = 0
+    self.confirmed = self.continuous or self.recovery_frames == RECOVERY_FRAMES
+    if not self.continuous and not provisional:
+      self.base_magnitude = 0.
       self.active_edge = None
       self.correction = 0.
       return 0.
 
-    # No learned bias, low-speed boost or carryover of an old target. The
-    # entry ramp never delays a reduction imposed by nearer paint.
-    authority = .5 if current.edges_only or not self.confirmed else 1.
+    # Keep the original ramp independent. No recovery contribution can seed
+    # a bridge, start steering, or survive a narrowing or loss of evidence.
+    authority = .5 if current.edges_only or not self.continuous else 1.
     error = abs(current.error)
-    if not self.confirmed and self.spatial_width is not None:
-      # A remembered width may only restrict this frame's displacement.
+    if not self.continuous and self.spatial_width is not None:
       error = max(0., error - .5 * max(0., current.limited_width - self.spatial_width))
-    limit = _bounded_correction(math.copysign(error, current.error), speed, curvature, authority)
-    step = ENGAGE_STEP * (.25 if not self.confirmed else .5)
-    if not self.confirmed and current.offset is not None and not current.offset.precise:
-      limit = min(limit, .5 * abs(self.correction))
-    magnitude = min(limit, abs(self.correction) + step)
+    target = math.copysign(error, current.error)
+    limit = _bounded_correction(target, speed, curvature, authority)
+    step = ENGAGE_STEP * (.25 if not self.continuous else .5)
+    if not self.continuous and current.offset is not None and not current.offset.precise:
+      limit = min(limit, .5 * self.base_magnitude)
+    self.base_magnitude = min(limit, self.base_magnitude + step)
+    magnitude = self.base_magnitude
+    # The first returning frame verifies support without adding a pulse.
+    if self.recovery_frames > 1 and magnitude > 0.:
+      authority = .5 + .5 * (self.recovery_frames - 1) / (RECOVERY_FRAMES - 1)
+      recovered = _bounded_correction(target, speed, curvature, authority)
+      # Against a bend, taper the increment to zero where the original
+      # request cancels the model. Recovery alone cannot reverse that request.
+      if target * curvature < 0.:
+        recovered = min(recovered, magnitude + abs(abs(curvature) - magnitude))
+      magnitude = min(recovered, abs(self.correction) + step)
     self.correction = math.copysign(magnitude, current.error)
     self.active_edge = current if magnitude > 0. else None
     return self.correction

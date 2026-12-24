@@ -312,6 +312,147 @@ def test_spatial_estimate_never_promotes_itself_to_full_steering():
   assert drive(p, data) > 0. and p.confirmed
 
 
+def hybrid_width(width, direction=1):
+  """A reliable line beside a weak nearer marking and a parallel, moving road edge."""
+  data = crowded(direction)
+  other = 1 if direction == 1 else 0
+  data['road_edges'][0, other, :, 0] = direction * (width - 1.1)
+  data['road_edges_stds'][0, other, :, 0] = .20
+  data['lane_lines'][0, 1 + other, :, 0] = direction * 1.75
+  data['lane_lines_prob'][0, 3 + 2 * other] = .10
+  return data
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_hybrid_rebuilds_only_from_good_live_widths(direction):
+  p = CenteringPolicy()
+  good, dip = hybrid_width(3.10, direction), hybrid_width(2.95, direction)
+  # The first four samples only qualify provisional steering. Seven plus
+  # eight plus five good frames qualify recovery despite two brief dips.
+  partial = direction * drive(p, good, SPATIAL_FRAMES - 1 + 7)
+  for missed, valid in ((2, 8), (4, 4)):
+    for _ in range(missed):
+      assert direction * drive(p, dip) == pytest.approx(partial)
+    assert direction * drive(p, good, valid) == pytest.approx(partial)
+    assert not p.recovery_frames
+  assert direction * drive(p, good) == pytest.approx(partial)
+  assert p.recovery_frames == 1 and not p.confirmed
+  assert direction * drive(p, dip, 2) == pytest.approx(partial)
+  assert not p.recovery_frames
+  recovered = [direction * drive(p, good) for _ in range(5)]
+  assert recovered == pytest.approx([partial, partial + ENGAGE_STEP / 4, partial + ENGAGE_STEP / 2, partial + 3 * ENGAGE_STEP / 4, partial * 2])
+  assert p.confirmed and not p.continuous
+  assert state(p).limitedWidth == pytest.approx(2.85)
+  assert state(p).edgeOffset == pytest.approx(.325 * direction)
+  assert p.normal.learned_width is None and p.normal.bias == 0.
+  assert direction * drive(p, good, HYBRID_FRAMES) == pytest.approx(recovered[-1])
+  assert p.continuous and not p.recovery_frames
+
+
+@pytest.mark.parametrize('fault', ['persistent', 'slow', 'narrow', 'near_paint', 'anchor', 'edge', 'split', 'signal',
+                                   'override', 'stale', 'side', 'intent', 'disabled', 'short', 'lane_change'])
+def test_hybrid_dips_cannot_bank_unqualified_history(fault):
+  p, good, dip = CenteringPolicy(), hybrid_width(3.10), hybrid_width(2.95)
+  drive(p, good, 35)
+  assert p.confirmed
+  kwargs = {}
+  if fault == 'persistent':
+    drive(p, dip, 4)
+  elif fault == 'slow':
+    for _ in range(3):
+      drive(p, dip, frame_time=p.last_time + .074)
+    assert not p.hybrid_window
+    dip = good
+  elif fault == 'narrow':
+    dip = hybrid_width(2.89)
+  elif fault == 'near_paint':
+    dip['lane_lines'][0, 2, 10, 0] = 1.69
+  elif fault == 'anchor':
+    dip['lane_lines_prob'][0, 3] = .84
+  elif fault == 'edge':
+    dip['road_edges_stds'][0, 1, :, 0] = .36
+  elif fault == 'split':
+    dip['road_edges'][0, 1, 7, 0] += .40
+  elif fault == 'signal':
+    kwargs['blinkers_active'] = True
+  elif fault == 'override':
+    kwargs['steering_pressed'] = True
+  elif fault == 'stale':
+    kwargs['frame_time'] = p.last_time + .1
+  elif fault == 'side':
+    dip = hybrid_width(2.95, -1)
+  elif fault == 'intent':
+    dip['desire_state'][0, 1] = .15
+  elif fault == 'disabled':
+    kwargs['hybrid_enabled'] = False
+  elif fault == 'short':
+    dip['plan'][0, :, 0] *= .27
+  elif fault == 'lane_change':
+    kwargs['lane_change_active'] = True
+  drive(p, dip, **kwargs)
+  assert not p.confirmed and not p.recovery_frames
+  assert len(p.hybrid_window) <= 1
+  for _ in range(HYBRID_FRAMES - 2):
+    drive(p, good)
+    assert not p.recovery_frames and not p.confirmed
+
+
+def test_repeated_width_dips_and_compressed_time_do_not_earn_credit():
+  good, dip = hybrid_width(3.10), hybrid_width(2.95)
+  p = CenteringPolicy()
+  for _ in range(15):
+    drive(p, good, 5)
+    assert not p.confirmed and not p.recovery_frames
+    drive(p, dip, 4)
+  p = CenteringPolicy()
+  drive(p, good, 30)
+  drive(p, dip)
+  drive(p, good, frame_time=p.last_time + .074)
+  for _ in range(3):
+    drive(p, good, frame_time=p.last_time + .042)
+  assert not p.confirmed and p.recovery_frames < 4
+
+
+@pytest.mark.parametrize('direction', [-1, 1])
+def test_recovery_tapers_at_cancellation_and_cannot_reverse_a_bend(direction):
+  p = CenteringPolicy()
+  good = hybrid_width(3.10, direction)
+  drive(p, good, 30)
+  half = direction * drive(p, hybrid_width(2.95, direction))
+  drive(p, good, 5)
+  assert p.confirmed and not p.continuous
+  for lean in (.00011, half + 1e-9, half, half - 1e-9):
+    net = direction * drive(p, good, e2e_curvature=-direction * lean)
+    assert net == pytest.approx(2. * max(0., half - lean), abs=1e-12)
+
+
+def test_recovered_magnitude_cannot_seed_a_bridge_or_weak_anchor():
+  for bridge in (True, False):
+    p, good = CenteringPolicy(), hybrid_width(3.10)
+    drive(p, good, 30)
+    half = drive(p, hybrid_width(2.95))
+    assert drive(p, good, 5) == pytest.approx(2 * half)
+    if bridge:
+      good['road_edges_stds'][0, 1, :, 0] = .51
+      assert 0. < drive(p, good) <= half
+      assert p.bridge_active
+    else:
+      good['lane_lines_stds'][0, 1, :, 0] = .32
+      assert 0. < drive(p, good) <= half / 2
+    assert not p.recovery_frames and not p.hybrid_window
+
+
+def test_recovered_hybrid_still_respects_a_turn_and_loses_weak_paint_immediately():
+  p, good = CenteringPolicy(), hybrid_width(3.10)
+  drive(p, good, 30)
+  drive(p, hybrid_width(2.95))
+  assert -.00016 < drive(p, good, 5, e2e_curvature=-.00016) <= -.00008
+  assert p.confirmed and not p.continuous
+  good['lane_lines'][0, 2, 9, 0] = 1.05
+  assert drive(p, good) == 0.
+  assert not p.hybrid_window and not state(p).active
+
+
 @pytest.mark.parametrize('fault', ['taper', 'narrow', 'wide', 'split', 'crossing', 'outer_nan', 'invalid_std', 'turn', 'override', 'signal',
                                    'disable', 'gap', 'opposite', 'both_painted', 'bad_edge'])
 def test_fast_path_hard_vetoes_clear_early_width(fault):
